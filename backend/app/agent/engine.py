@@ -219,7 +219,7 @@ async def run_agent_pipeline(prompt_text: str, force_refresh: bool = False) -> A
     yield {
         "type": "log",
         "tag": "SUCCESS",
-        "message": f"Gemini 2.5 초고속 두뇌가 [{market_data.get('symbol', symbol)}] 100% 매칭 리포트 작성 중...",
+        "message": f"Gemini 3.8 Flash 두뇌가 [{market_data.get('symbol', symbol)}] 100% 매칭 리포트 작성 중...",
         "level": "success"
     }
 
@@ -343,15 +343,15 @@ E (Example) - 출력 형식
 """
         def _call_gemini():
             if not genai_client:
-                return ""
-            # 최신 유효 모델 목록 (404 방지 및 안정성 확보)
+                return "", None, []
+            # 무료 티어 최적화 우선순위 (1순위: 3.8 Flash, 429 한도 초과/오류 시 하위 모델 자동 폴백)
             models_to_try = [
-                "gemini-2.5-flash",
+                "gemini-3.8-flash",
                 "gemini-3.6-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3.1-pro-preview"
             ]
-            for model_name in models_to_try:
+            fallback_notes = []
+            for idx, model_name in enumerate(models_to_try):
                 try:
                     resp = genai_client.models.generate_content(
                         model=model_name,
@@ -362,16 +362,38 @@ E (Example) - 출력 형식
                         )
                     )
                     if resp and resp.text:
-                        return resp.text
+                        return resp.text, model_name, fallback_notes
                 except Exception as e:
-                    print(f"[GENAI CALL ERROR with {model_name}] {e}")
+                    err_str = str(e)
+                    print(f"[GENAI CALL ERROR with {model_name}] {err_str}")
+                    next_model = models_to_try[idx + 1] if idx + 1 < len(models_to_try) else None
+                    if next_model:
+                        reason = "무료 일일/분당 한도 초과(429)" if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str) else "호출 오류"
+                        fallback_notes.append(f"{model_name} {reason} → {next_model} 모델로 자동 전환")
                     continue
-            return ""
+            return "", None, fallback_notes
 
+        used_model = None
+        fallback_notes = []
         try:
-            final_report = await asyncio.to_thread(_call_gemini)
+            final_report, used_model, fallback_notes = await asyncio.to_thread(_call_gemini)
         except Exception as e:
             print(f"[GENAI EXEC ERROR] {e}")
+
+        for note in fallback_notes:
+            yield {
+                "type": "log",
+                "tag": "FALLBACK",
+                "message": note,
+                "level": "info"
+            }
+        if used_model:
+            yield {
+                "type": "log",
+                "tag": "LLM",
+                "message": f"적용 모델: {used_model} (리포트 생성 완료)",
+                "level": "success"
+            }
 
     # Fallback 리포트
     if not final_report:

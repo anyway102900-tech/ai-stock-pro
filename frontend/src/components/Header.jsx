@@ -25,7 +25,7 @@ export default function Header({ status = 'ready', activeTab = 'analyze', onTabC
           </div>
           <div className="status-chip">
             <Cpu size={14} color="#a855f7" />
-            <span>LLM: <strong>Gemini 2.5 / 1.5</strong></span>
+            <span>LLM: <strong>Gemini 3.8 Flash</strong></span>
           </div>
           <div className="status-chip">
             <span className="pulse-dot" style={{ backgroundColor: status === 'analyzing' ? '#f59e0b' : '#10b981' }}></span>
