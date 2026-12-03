@@ -19,6 +19,7 @@ export default function App() {
   const [logs, setLogs] = useState([]);
   const [report, setReport] = useState(null);
   const [sources, setSources] = useState([]);
+  const [kpis, setKpis] = useState(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [reportCount, setReportCount] = useState(0);
@@ -193,6 +194,7 @@ export default function App() {
     setLogs([]);
     setReport(null);
     setSources([]);
+    setKpis(null);
 
     addLog('INFO', 'RICE 프롬프트 수신 및 요구조건 분석 시작', 'info');
 
@@ -253,6 +255,7 @@ export default function App() {
                 } else if (parsed.type === 'result') {
                   setReport(parsed.report);
                   setSources(parsed.sources || []);
+                  setKpis(parsed.kpis || null);
                   backendSuccess = true;
                   // 분석 완료 시 자동 저장
                   handleSaveReport(parsed.report);
@@ -297,6 +300,7 @@ export default function App() {
           <ReportViewer 
             report={report} 
             sources={sources} 
+            kpis={kpis}
             isAnalyzing={isAnalyzing} 
             onSaveReport={handleSaveReport}
             isSaved={isSaved}

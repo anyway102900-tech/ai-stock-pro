@@ -1144,13 +1144,78 @@ body {
   display: none;
 }
 
+/* 상단 6대 핵심 투자지표 요약 바 (Equity Research KPI Strip) */
+.kpi-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 22px;
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.kpi-cell {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 4px;
+}
+
+.kpi-cell:last-child {
+  border-right: none;
+}
+
+.kpi-label {
+  font-size: 0.73rem;
+  color: #94a3b8;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.kpi-value {
+  font-size: 0.9rem;
+  color: #f8fafc;
+  font-weight: 700;
+}
+
+/* 테이블 첫 열(언론사/지표/회계연도) 세로 1글자 줄바꿈 현상 방지 */
+.report-content th:first-child,
+.report-content td:first-child {
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .kpi-summary-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .kpi-cell:nth-child(3) {
+    border-right: none;
+  }
+  .kpi-cell:nth-child(-n+3) {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+}
+
+@media (max-width: 560px) {
+  .kpi-summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* ============================================================
    🖨️ PDF 인쇄 스타일 (@media print)
    ============================================================ */
 @media print {
+  @page {
+    margin: 14mm 12mm;
+  }
+
   body {
     background: #ffffff !important;
     color: #111827 !important;
+    font-size: 10pt !important;
   }
 
   .no-print,
@@ -1162,6 +1227,11 @@ body {
   .card-header-bar,
   .source-box {
     display: none !important;
+  }
+
+  .dashboard-container {
+    padding: 0 !important;
+    max-width: 100% !important;
   }
 
   .modal-backdrop {
@@ -1178,6 +1248,7 @@ body {
     color: #111827 !important;
     max-height: none !important;
     overflow: visible !important;
+    padding: 0 !important;
   }
 
   .modal-body,
@@ -1188,45 +1259,84 @@ body {
 
   .print-only-header {
     display: block !important;
-    margin-bottom: 20px;
+    margin-bottom: 14px !important;
     color: #111827 !important;
   }
 
-  .print-only-header h1 {
-    font-size: 1.6rem;
-    font-weight: 800;
-    margin-bottom: 6px;
+  .kpi-summary-strip {
+    grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+    border: 1px solid #cbd5e1 !important;
+    background: #f8fafc !important;
+    border-radius: 4px !important;
+    margin-bottom: 16px !important;
+    page-break-inside: avoid !important;
   }
 
-  .print-only-header p {
-    font-size: 0.85rem;
-    color: #4b5563;
-    margin-bottom: 12px;
+  .kpi-cell {
+    border-right: 1px solid #cbd5e1 !important;
+    padding: 7px 8px !important;
+  }
+
+  .kpi-label {
+    background: #0f172a !important;
+    color: #ffffff !important;
+    margin: -7px -8px 5px -8px !important;
+    padding: 4px 8px !important;
+    font-size: 7.5pt !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .kpi-value {
+    color: #0f172a !important;
+    font-size: 8.8pt !important;
+  }
+
+  .table-responsive {
+    overflow: visible !important;
+    border: none !important;
+    margin: 10px 0 !important;
   }
 
   table {
     border-collapse: collapse !important;
     width: 100% !important;
-    margin: 12px 0 !important;
+    margin: 8px 0 !important;
+    font-size: 8.8pt !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+  }
+
+  h2, h3 {
+    page-break-after: avoid !important;
+    color: #0f172a !important;
   }
 
   th, td {
-    border: 1px solid #d1d5db !important;
+    border: 1px solid #cbd5e1 !important;
     color: #111827 !important;
     background: #ffffff !important;
-    padding: 6px 10px !important;
+    padding: 6px 8px !important;
   }
 
   th {
-    background: #f3f4f6 !important;
+    background: #0f172a !important;
+    color: #ffffff !important;
     font-weight: 700 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   blockquote {
-    border-left: 4px solid #3b82f6 !important;
-    background: #f8fafc !important;
+    border-left: 4px solid #2563eb !important;
+    background: #eff6ff !important;
     color: #1e293b !important;
-    padding: 8px 12px !important;
+    padding: 10px 14px !important;
+    page-break-inside: avoid !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 }
 

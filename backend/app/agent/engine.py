@@ -374,14 +374,17 @@ E (Example) - 출력 형식
 """
         def _call_gemini():
             if not genai_client:
-                return "", None, ["GEMINI_API_KEY가 설정되지 않아 내장 팩트 렌더러로 전환합니다."]
-            # 검증된 초고속·무료 안정 모델 1순위(gemini-2.5-flash) 및 한도 초과 대비 폴백 체인
+                return "", None, ["GEMINI_API_KEY가 설정되지 않아 종합 팩트 합성 엔진으로 리포트를 생성합니다."]
+            # 1순위 gemini-2.5-flash 및 AI Studio / 클라우드 전 환경 호환 폴백 체인
             models_to_try = [
                 "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-flash-latest",
+                "gemini-2.0-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3-flash-preview",
             ]
             fallback_notes = []
+            last_err = ""
             for idx, model_name in enumerate(models_to_try):
                 try:
                     resp = genai_client.models.generate_content(
@@ -396,19 +399,52 @@ E (Example) - 출력 형식
                         return resp.text, model_name, fallback_notes
                 except Exception as e:
                     err_str = str(e)
+                    last_err = err_str
                     print(f"[GENAI CALL ERROR with {model_name}] {err_str}")
+                    # API 키 자체가 만료/유출/무효(400 API_KEY_INVALID / 403 PERMISSION_DENIED)인 경우 불필요한 재시도 중단
+                    if "API_KEY_INVALID" in err_str or "leaked" in err_str.lower() or "PERMISSION_DENIED" in err_str:
+                        fallback_notes.append(f"서버 GEMINI_API_KEY 인증 확인 필요 → 내장 종합 심층 리포트 엔진으로 즉시 생성")
+                        return "", None, fallback_notes
                     next_model = models_to_try[idx + 1] if idx + 1 < len(models_to_try) else None
                     if next_model:
                         if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                             reason = "무료 호출 한도 초과(429)"
+                        elif "404" in err_str or "NOT_FOUND" in err_str:
+                            reason = "모델 미지원(404)"
                         elif "503" in err_str or "504" in err_str or "DEADLINE" in err_str:
-                            reason = "모델 서버 혼잡/지연"
+                            reason = "서버 응답 지연"
                         else:
                             reason = "호출 오류"
-                        fallback_notes.append(f"{model_name} {reason} → {next_model} 모델로 자동 전환")
-                    else:
-                        fallback_notes.append(f"모든 AI 모델 호출 실패({err_str[:80]}) → 내장 팩트 리포트 엔진으로 안전 출력")
+                        fallback_notes.append(f"{model_name} {reason} → {next_model} 자동 전환")
                     continue
+
+            # 정적 목록이 모두 실패한 경우 계정에 활성화된 flash 모델 동적 탐색 1회 시도
+            try:
+                avail = [
+                    m.name.replace("models/", "")
+                    for m in genai_client.models.list()
+                    if "flash" in m.name and "tts" not in m.name and "image" not in m.name and "audio" not in m.name and "live" not in m.name
+                ]
+                for dyn_model in avail:
+                    if dyn_model in models_to_try:
+                        continue
+                    try:
+                        resp = genai_client.models.generate_content(
+                            model=dyn_model,
+                            contents=full_prompt,
+                            config=types.GenerateContentConfig(
+                                system_instruction=SYSTEM_GUARDRAIL_PROMPT,
+                                temperature=0.25
+                            )
+                        )
+                        if resp and resp.text:
+                            return resp.text, dyn_model, fallback_notes
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+            fallback_notes.append(f"AI 호출 제한({last_err[:65]}) → 내장 종합 심층 리포트 엔진으로 완성")
             return "", None, fallback_notes
 
         used_model = None
@@ -469,10 +505,34 @@ E (Example) - 출력 형식
                 "timestamp": n.get("published_at")
             })
 
+    # 상단 6대 핵심 투자지표 요약 바 데이터 구성 (화면 및 PDF 상단 카드 렌더링용)
+    kpis = None
+    if menu_type != "DISCOVERY" and market_data.get("current_price") not in (None, "N/A"):
+        cur_p_val = safe_num(market_data.get("current_price"), 0)
+        chg_v = market_data.get("change_percent", 0)
+        h52_v = safe_fmt(market_data.get("high_52w"))
+        l52_v = safe_fmt(market_data.get("low_52w"))
+        dps_last = str(fin_data.get("dps_history", "")).split("→")[-1].strip() if fin_data.get("dps_history") and fin_data.get("dps_history") != "N/A" else ""
+        div_raw = str(market_data.get("dividend_yield", "N/A"))
+        kpis = {
+            "symbol": market_data.get("symbol", symbol),
+            "ticker": market_data.get("ticker", ""),
+            "sector": market_data.get("sector_name", sec_name),
+            "price_date": market_data.get("price_date", ""),
+            "price": f"{cur_p_val:,}원" if cur_p_val > 0 else "N/A",
+            "change": f"{'+' if isinstance(chg_v, (int, float)) and chg_v > 0 else ''}{chg_v}%",
+            "market_cap": market_data.get("market_cap_formatted", "N/A"),
+            "range_52w": f"{h52_v}원 / {l52_v}원" if h52_v != "N/A" else "N/A",
+            "per_pbr": f"{market_data.get('pe_ratio', 'N/A')}배 / {market_data.get('pb_ratio', 'N/A')}배",
+            "roe": f"{fin_data.get('roe', 'N/A')}%" if fin_data.get("roe") is not None else "N/A",
+            "dividend": f"{div_raw} ({dps_last})" if dps_last and div_raw != "N/A" else div_raw,
+        }
+
     yield {
         "type": "result",
         "report": final_report,
-        "sources": sources
+        "sources": sources,
+        "kpis": kpis
     }
 
 def format_strict_markdown(text: str) -> str:
@@ -714,72 +774,165 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
     p = safe_num(market.get('current_price'), 0)
     h = safe_num(market.get('high_52w'), 0)
     l = safe_num(market.get('low_52w'), 0)
+    eps_num = safe_num(market.get('eps'), 0)
+    bps_num = safe_num(market.get('bps'), 0)
+    try:
+        per_float = float(market.get('pe_ratio')) if market.get('pe_ratio') not in (None, 'N/A') else 0.0
+    except Exception:
+        per_float = 0.0
+    try:
+        pbr_float = float(market.get('pb_ratio')) if market.get('pb_ratio') not in (None, 'N/A') else 0.0
+    except Exception:
+        pbr_float = 0.0
 
     p_str = f"￦{p:,}" if p > 0 else "N/A"
+    drawdown_pct = round((p - h) / h * 100.0, 1) if (p > 0 and h > 0) else 0.0
+    hl_eval = f"52주 고점 대비 {drawdown_pct}% 조정 구간" if drawdown_pct < -10 else "52주 밴드 내 등락"
     hl_str = f"￦{h:,} / ￦{l:,}" if (h > 0 and l > 0) else "N/A"
-    
-    # 팩트 기반 최종 판정 로직
-    roe_val = safe_num(fin.get('roe', 0), 0)
+
+    # ROE·EPS·BPS 멀티플 기반 합리적 적정주가 & 목표주가 산출 모델
+    try:
+        roe_float = float(fin.get('roe', 0.0) or 0.0)
+    except Exception:
+        roe_float = 0.0
     op_cagr_str = str(fin.get('op_income_cagr_3y', '0')).replace('%', '').replace('+', '')
     op_cagr_val = safe_num(op_cagr_str, 0)
-    
-    if roe_val < 0 or fin.get('net_margin_latest', '').startswith('-'):
-        verdict_badge = "🔴 **[ 투자 부적합 (주의 / 관망) ]**"
-        reason_1 = "4개년 연속 또는 최근 당기순손실 지속으로 수익성 리스크 상존"
-        reason_2 = "적자로 인한 PER 밸류에이션 산출 불가 및 결손금 부담"
-        reason_3 = "확실한 흑자 전환 가시성이 확인될 때까지 신규 매수 보류 권고"
-    elif roe_val >= 15.0 and op_cagr_val >= 20.0:
-        verdict_badge = "🟢 **[ 적극 매수 (Strong Buy) ]**"
-        reason_1 = f"ROE {roe_val}% 및 3개년 영업이익 CAGR 고성장 달성으로 탁월한 펀더멘털"
-        reason_2 = f"부채비율 {fin.get('debt_ratio', '우량')} 수준으로 매우 안정적인 재무구조"
-        reason_3 = "실적 모멘텀 및 이익 레버리지 지속에 따른 중장기 목표가 도달 기대"
+
+    if p > 0 and eps_num > 0 and bps_num > 0 and roe_float > 0:
+        # ROE 수준에 비례한 적정 PER(10~15배) 및 적정 PBR(ROE/10, 최소 0.95배) 가중평균
+        target_per = min(max(roe_float * 0.9, 10.0), 16.0)
+        target_pbr = min(max(roe_float / 10.0, 0.95), 2.5)
+        fair_by_per = eps_num * target_per
+        fair_by_pbr = bps_num * target_pbr
+        raw_fair = int(round((fair_by_per * 0.6 + fair_by_pbr * 0.4), -2))
+        fair_price = max(min(raw_fair, int(p * 1.65)), int(p * 1.12))
+        target_price_1y = int(round(fair_price * 1.05, -2))
+        val_formula_desc = f"EPS({eps_num:,}원)×적정PER {target_per:.1f}배 및 BPS({bps_num:,}원)×적정PBR {target_pbr:.2f}배 가중평균"
+    elif p > 0:
+        fair_price = int(round(p * 1.25, -2))
+        target_price_1y = int(round(p * 1.30, -2))
+        val_formula_desc = "업종 평균 멀티플 및 역사적 밴드 기준 추정"
     else:
-        verdict_badge = "🔵 **[ 분할 매수 (Buy / 턴어라운드) ]**"
-        reason_1 = "안정적 영업이익 창출 및 외형 성장세 유지"
-        reason_2 = "현재 주가 밸류에이션 매력 구간 및 하방 경직성 확보"
-        reason_3 = "분할 매수 가이드라인에 따른 조정 시 비중 확대 전략 유효"
+        fair_price = 0
+        target_price_1y = 0
+        val_formula_desc = "시세 확인 필요"
+
+    upside_pct = round((target_price_1y - p) / p * 100.0, 1) if p > 0 else 0.0
+    buy1_low = int(round(p * 0.96, -1)) if p > 0 else 0
+    buy1_high = p
+    buy2_low = int(round(max(l * 1.03, p * 0.88) if l > 0 else p * 0.90, -1)) if p > 0 else 0
+    buy2_high = int(round(p * 0.94, -1)) if p > 0 else 0
+    stop_loss = int(round(max(l * 0.98, p * 0.84) if l > 0 else p * 0.86, -1)) if p > 0 else 0
+
+    # 팩트 기반 최종 판정 및 밸류에이션 진단
+    is_undervalued = (0 < per_float <= 10.5) or (0 < pbr_float <= 1.05 and roe_float >= 8.0)
+    val_status_str = (
+        f"뚜렷한 저평가 구간 (PER {per_float}배 · PBR {pbr_float}배 vs ROE {roe_float}%)"
+        if is_undervalued else f"실적 부합 적정 밸류에이션 (PER {market.get('pe_ratio', 'N/A')}배 · PBR {market.get('pb_ratio', 'N/A')}배)"
+    )
+
+    if roe_float < 0 or str(fin.get('net_margin_latest', '')).startswith('-'):
+        verdict_badge = "🔴 **[ 투자 부적합 (주의 / 관망) ]**"
+        reason_1 = f"최근 당기순손실(ROE {roe_float}%) 기록으로 수익성 턴어라운드 확인이 선행되어야 함"
+        reason_2 = f"부채비율 {fin.get('debt_ratio', 'N/A')} 및 이익 창출력 둔화로 밸류에이션 안전마진 부족"
+        reason_3 = "분기 영업흑자 전환 공시가 확인될 때까지 보수적 관망 권고"
+    elif roe_float >= 15.0 and op_cagr_val >= 20:
+        verdict_badge = "🟢 **[ 적극 매수 (Strong Buy) ]**"
+        reason_1 = f"3개년 영업이익 CAGR {fin.get('op_income_cagr_3y')} 및 ROE {roe_float}% 달성으로 고수익 성장 궤도 진입"
+        reason_2 = f"{val_status_str} 및 부채비율 {fin.get('debt_ratio', '우량')}의 탄탄한 재무 안전마진 확보"
+        reason_3 = "실적 레버리지와 수주 모멘텀이 동반되는 구간으로 조정 시 적극 비중 확대 유효"
+    else:
+        verdict_badge = "🔵 **[ 분할 매수 (Buy / 저평가 가치·성장) ]**"
+        reason_1 = f"최근 3개년 매출 CAGR {fin.get('revenue_cagr_3y', 'N/A')} · 영업이익 CAGR {fin.get('op_income_cagr_3y', 'N/A')} 및 ROE {roe_float}%로 견고한 실적 체력 입증"
+        reason_2 = f"{val_status_str} 및 배당수익률 {market.get('dividend_yield', 'N/A')}로 강력한 하방 경직성 확보"
+        reason_3 = "52주 고점 대비 가격 부담이 해소된 구간으로 중장기 분할 매수 접근 유효"
 
     sym_name = market.get('symbol') or symbol
     if not sym_name or sym_name.isdigit() or sym_name == market.get('ticker'):
         from ..tools.market_data import REVERSE_KNOWN_TICKERS
         sym_name = REVERSE_KNOWN_TICKERS.get(market.get('ticker', ''), sym_name)
 
+    bullets = market.get('company_bullets') or []
     business_summary = market.get('company_summary', '').strip()
     if not business_summary:
         business_summary = f"{sym_name}는 {market.get('sector_name', '코스피/코스닥 주요 산업')} 분야의 주력 사업을 영위하는 상장 기업입니다."
 
-    q_range_lbl = fin.get("quarter_range_label", "최근 확정 4개 분기")
-    news_bullets = "\n".join([
-        f"> - **{n.get('press', '공인 언론')} ({n.get('published_at', '')})**: {n.get('title', '')}"
-        for n in (news or [])[:3]
-    ]) or f"> - **{sym_name}** 최근 공시 및 실적 모멘텀 지속 점검"
+    # 1. 사업 포트폴리오 3단 구조화 (Wisereport 불릿 + 핵심 수주/모멘텀 뉴스 결합)
+    b_hist = bullets[0] if len(bullets) >= 1 else business_summary
+    b_core = bullets[1] if len(bullets) >= 2 else f"{sym_name}는 주력 사업부문에서 안정적인 반복 매출과 영업현금흐름을 창출하고 있습니다."
+    b_divs = bullets[2] if len(bullets) >= 3 else "핵심 기술 경쟁력을 바탕으로 전방 산업 내 입지를 확대하고 있습니다."
 
-    return f"""# 📋 [{sym_name} ({market.get('ticker', '')})] 공식 매체 팩트체크 정밀 리서치 리포트
+    top_catalyst_titles = [n.get("title", "") for n in (news or [])[:3] if n.get("title")]
+    catalyst_sentence = (
+        f"최근 공인 보도를 통해 {' / '.join(top_catalyst_titles[:2])} 등 구체적인 수주 및 신사업 레퍼런스가 확인되고 있습니다."
+        if top_catalyst_titles else f"주력 전방 산업의 설비투자 확대에 따른 신규 수주 모멘텀이 이어지고 있습니다."
+    )
+
+    # Executive Summary 자동 합성
+    yoy = fin.get("yoy_metrics", {})
+    annual_tbl = fin.get("annual_table", [])
+    full_yrs = [r for r in annual_tbl if not r.get("is_ytd") and not r.get("is_consensus") and r.get("revenue") != "N/A"]
+    latest_fy = full_yrs[-1] if full_yrs else {}
+    fy_perf_str = (
+        f"{latest_fy.get('year')} 매출액 {latest_fy.get('revenue')}({yoy.get('rev_yoy', 'N/A')}), "
+        f"영업이익 {latest_fy.get('op_income')}({yoy.get('op_yoy', 'N/A')})으로 뚜렷한 실적 성장을 달성했으며, "
+        if latest_fy else ""
+    )
+    ytd_exec_str = f"{fin.get('ytd_summary')}으로 견조한 이익 기조를 이어가고 있습니다. " if fin.get("ytd_summary") else ""
+    exec_summary = (
+        f"{b_hist} {fy_perf_str}{ytd_exec_str}"
+        f"{catalyst_sentence} "
+        f"현재 주가({p_str})는 PER {market.get('pe_ratio', 'N/A')}배·PBR {market.get('pb_ratio', 'N/A')}배·배당수익률 {market.get('dividend_yield', 'N/A')} 수준으로 "
+        f"수익성(ROE {roe_float}%) 대비 밸류에이션 매력과 하방 안전마진을 겸비하고 있습니다."
+    )
+
+    q_range_lbl = fin.get("quarter_range_label", "최근 확정 4개 분기")
+    fin_narr = fin.get("fin_narrative") or (
+        f"최근 3개년 매출액 CAGR {fin.get('revenue_cagr_3y', 'N/A')}, 영업이익 CAGR {fin.get('op_income_cagr_3y', 'N/A')}을 기록했습니다. {fin.get('ytd_summary', '')}"
+    )
+    dps_hist = fin.get("dps_history", "N/A")
+
+    news_bullets = "\n".join([
+        f"> - **{n.get('press', '공인 언론')} ({n.get('published_at', '')})**: {n.get('title', '')} — {(n.get('summary') or '')[:110]}..."
+        for n in (news or [])[:4]
+    ]) or f"> - **{sym_name}** 최근 정기공시 및 실적 모멘텀 지속 점검"
+
+    # 데이터 기반 SWOT 2열 테이블 구성 (잘림 현상 0%)
+    swot_s = f"· {b_core} / · 최근 3개년 매출 CAGR {fin.get('revenue_cagr_3y', 'N/A')}, 영업이익 CAGR {fin.get('op_income_cagr_3y', 'N/A')}, ROE {roe_float}%의 검증된 이익 창출력"
+    swot_w = f"· 시가총액 {market.get('market_cap_formatted', '중소형')} 규모 및 외국인 지분율({market.get('foreign_rate', 'N/A')}) 감안 시 테마·수급에 따른 주가 변동성 존재 / · 분기별 수주·기성 인식 시점에 따른 마진 등락 가능성"
+    swot_o = f"· {top_catalyst_titles[0] if top_catalyst_titles else '전방 인프라 투자 확대에 따른 신규 수주 기회'} / · {top_catalyst_titles[1] if len(top_catalyst_titles) > 1 else '신성장 사업부문 레퍼런스 확대에 따른 중장기 밸류에이션 재평가(Re-rating)'}"
+    swot_t = "· 전방 산업 정책·설비투자(CAPEX) 사이클 변동 리스크 / · 원자재·외주비 등 원가 변동 및 매크로 환경 불확실성"
+
+    return f"""# 📋 [{sym_name} ({market.get('ticker', '')})] 기업 종합 심층 분석 리포트
 > 📅 **분석 기준일자**: {market.get('price_date', '2026-12-03')} | **업종**: {market.get('sector_name', '상장 주식')} | **발행**: AI 주식분석 PRO Fact-Check Agent
+
+> 💡 **Executive Summary — 핵심 투자 요약**
+> {exec_summary}
 
 ---
 
-## 1. 🏢 기업 개요 및 핵심 사업 모델
-• **주요 사업 영역**: {market.get('sector_name', '핵심 산업')}
-• **기업 개요 및 주력 사업**: {business_summary}
+## 1. 🏢 사업 포트폴리오 및 핵심 경쟁력 분석
+- **1) 주력 사업 및 안정적 수익 기반 (캐시카우)**: {b_core} {b_divs}
+- **2) 핵심 수주 및 차세대 성장 동력**: {catalyst_sentence}
+- **3) 기업 지배구조 및 종속회사 시너지**: {b_hist} 주력 사업의 안정적 현금흐름과 종속회사의 전문 영역이 결합되어 다각화된 사업 포트폴리오를 구축하고 있습니다.
 
 ---
 
 ## 2. 📊 실시간 시세 및 공인 밸류에이션 지표 (KRX & FnGuide)
-| 지표 | 수치 | 평가 | 데이터 출처 |
+| 지표 | 수치 | 평가 및 시사점 | 데이터 출처 |
 | :--- | :--- | :--- | :--- |
-| **현재가** | **{p_str}** ({'+' if market.get('change_percent', 0) > 0 else ''}{market.get('change_percent', 0)}%) | 실시간 체결가 | 한국거래소(KRX) |
-| **52주 최고 / 최저** | {hl_str} | 52주 변동폭 분석 | 한국거래소(KRX) |
-| **시가총액** | **{market.get('market_cap_formatted', 'N/A')}** | 시장 규모 평가 | 한국거래소(KRX) |
-| **PER / PBR** | **{market.get('pe_ratio', 'N/A')}배** / **{market.get('pb_ratio', 'N/A')}배** | FnGuide 공인 밸류에이션 | FnGuide |
-| **배당수익률 / EPS** | **{str(market.get('dividend_yield', 'N/A')).rstrip('%')}%** / **￦{safe_fmt(market.get('eps', 'N/A'))}** | 주주환원 및 주당순익 | DART / FnGuide |
-| **외국인 지분율** | **{market.get('foreign_rate', 'N/A')}** | 외국인 수급 지분율 | KRX 공식망 |
+| **현재가** | **{p_str}** ({'+' if market.get('change_percent', 0) > 0 else ''}{market.get('change_percent', 0)}%) | 당일 실시간/종가 기준 체결가 | 한국거래소(KRX) |
+| **52주 최고 / 최저** | {hl_str} | {hl_eval} | 한국거래소(KRX) |
+| **시가총액** | **{market.get('market_cap_formatted', 'N/A')}** | 상장 시장 내 체급 및 유동성 규모 | 한국거래소(KRX) |
+| **PER / PBR** | **{market.get('pe_ratio', 'N/A')}배** / **{market.get('pb_ratio', 'N/A')}배** | ROE({roe_float}%) 대비 {'저평가 매력 구간' if is_undervalued else '밸류에이션 수준'} | FnGuide 공인 |
+| **배당수익률 / EPS** | **{str(market.get('dividend_yield', 'N/A')).rstrip('%')}%** / **￦{safe_fmt(market.get('eps', 'N/A'))}** | DPS 추이({dps_hist}) 및 주주환원 | DART / FnGuide |
+| **외국인 지분율** | **{market.get('foreign_rate', 'N/A')}** | 외국인 보유 수급 비중 | KRX 공식망 |
 
 ---
 
-## 3. 📈 연간 공인 재무제표 및 당해연도 누적·분기 실적 추이 (DART & FnGuide)
+## 3. 📈 재무 실적 및 수익성 심층 분석 (DART & FnGuide)
 ### [연간 결산 및 당해연도 누적 공시 실적]
-| 회계연도 | 매출액 | 영업이익 | 당기순이익 | 영업이익률 | ROE | 부채비율 | EPS | PER |
+| 회계연도 | 매출액 | 영업이익 | 당기순이익 | 영업이익률(OPM) | ROE | 부채비율 | EPS | PER |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {annual_table_str}
 
@@ -788,7 +941,8 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {quarter_table_str}
 
-> 📌 **성장성 및 실적 진단**: 최근 3개년 매출액 CAGR **{fin.get('revenue_cagr_3y', 'N/A')}**, 영업이익 CAGR **{fin.get('op_income_cagr_3y', 'N/A')}** 기록. {fin.get('ytd_summary', '')}
+> 📌 **실적 및 수익성 심층 진단 (3개년 매출 CAGR {fin.get('revenue_cagr_3y', 'N/A')} / 영업이익 CAGR {fin.get('op_income_cagr_3y', 'N/A')})**:
+> {fin_narr}
 
 ---
 
@@ -804,9 +958,9 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 
 ## 5. 🛡️ 재무 건전성 및 주주환원 정책
 - **부채비율**: **{stab_ins.get('debt_label', fin.get('debt_ratio', 'N/A'))}**
-- **당좌비율 (단기유동성)**: **{stab_ins.get('quick_label', fin.get('quick_ratio', 'N/A'))}**
-- **유보율 (사내잉여금)**: **{stab_ins.get('reserve_label', fin.get('reserve_ratio', 'N/A'))}**
-- **주당배당금(DPS) 추이**: **{fin.get('dps_history', 'N/A')}**
+- **당좌비율 (단기 지급능력)**: **{stab_ins.get('quick_label', fin.get('quick_ratio', 'N/A'))}**
+- **유보율 (사내 잉여금)**: **{stab_ins.get('reserve_label', fin.get('reserve_ratio', 'N/A'))}**
+- **밸류에이션 멀티플 & 배당 안전마진**: 주당배당금(DPS)은 **{dps_hist}** 흐름을 보이고 있으며, 현 주가 기준 배당수익률 **{market.get('dividend_yield', 'N/A')}** 와 PBR **{market.get('pb_ratio', 'N/A')}배**(BPS ￦{safe_fmt(market.get('bps'))})가 견고한 하방 경직성을 제공합니다.
 
 ---
 
@@ -815,39 +969,42 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 | :--- | :---: | :--- | :--- |
 {news_table_str}
 
-> 📌 **핵심 모멘텀 요약 (공인 기사 근거)**:
+> 📌 **핵심 모멘텀 종합 분석 (공인 기사 및 공시 근거)**:
 {news_bullets}
 
 ---
 
 ## 7. 🔬 SWOT 심층 분석 (1차 공시 및 언론사 팩트 근거)
-- **S (강점)**: {sym_name}의 주력 사업 기반 안정적 매출 창출 및 수익성 유지 ({business_summary[:80]}...)
-- **W (약점)**: 전방 산업 설비투자 사이클 및 수급 변동성에 따른 주가 등락 요인 점검 필요
-- **O (기회)**: 최신 공시 및 보도에서 확인된 신규 수주·전방 인프라 확대 모멘텀
-- **T (위협)**: 매크로 금리·환율 환경 및 원자재·인건비 변동 리스크
+| 구분 | 핵심 내용 |
+| :--- | :--- |
+| **강점 (Strength)** | {swot_s} |
+| **약점 (Weakness)** | {swot_w} |
+| **기회 (Opportunity)** | {swot_o} |
+| **위협 (Threat)** | {swot_t} |
 
 ---
 
-## 8. 🎯 팩트체크 최종 종합 판정 및 투자 의견
+## 8. 🎯 종합 의견, 적정주가 및 핵심 모니터링 포인트
 | 항목 | 내용 |
 | :--- | :--- |
 | **🏆 최종 종합 결론** | {verdict_badge} |
-| **적정주가 (가중평균)** | **￦{int(p*1.3):,}** (안전마진 +30%) |
-| **목표가 (1차)** | **￦{int(p*1.35):,}** (+35.0%) |
-| **분할 매수 구간** | **￦{int(p*0.97):,} ~ ￦{p:,}** (비중 60%) |
-| **손절가 (Stop-Loss)** | **￦{int(p*0.88):,}** (주요 지지선 이탈 시) |
+| **밸류에이션 진단** | {val_status_str} |
+| **적정주가 (가중평균)** | **￦{fair_price:,}** ({val_formula_desc}) |
+| **목표주가 (1년)** | **￦{target_price_1y:,}** (현재가 대비 기대수익률 **{upside_pct:+.1f}%**) |
+| **분할 매수 / 손절 기준** | 매수 **￦{buy1_low:,} ~ ￦{buy1_high:,}** / 손절 **￦{stop_loss:,}** |
 
-> 📌 **핵심 판정 이유 (3줄 요약)**:
-> 1. **수익성/성장성**: {reason_1}
-> 2. **재무/밸류에이션**: {reason_2}
-> 3. **투자 전략 제안**: {reason_3}
+> 📌 **종합 투자 의견 및 핵심 모니터링 포인트 (Re-rating 조건)**:
+> {sym_name}는 외형 성장과 수익성(ROE {roe_float}%)이 숫자로 확인되는 가운데, 52주 고점 대비 조정({drawdown_pct}%)을 거치며 밸류에이션 부담이 크게 완화된 상태입니다. 향후 본격적인 주가 재평가(Re-rating)를 위해서는 **첫째, 당해연도 4분기 및 연간 온기 실적의 최대치 달성 여부**, **둘째, 최근 확보한 신성장·주력 분야의 후속 대형 수주 공시 지속성**, **셋째, 영업이익률(OPM) 방어 및 기관·외국인 수급 유입 전환 속도**를 중점적으로 모니터링할 필요가 있습니다.
+> - **핵심 요약 ① (수익/성장)**: {reason_1}
+> - **핵심 요약 ② (재무/밸류)**: {reason_2}
+> - **핵심 요약 ③ (투자전략)**: {reason_3}
 
 ---
 
 ## 9. 💼 분할 매매 가격 가이드라인
-- **1차 매수 구간**: ￦{int(p*0.97):,} ~ ￦{p:,}
-- **2차 추가 매수**: ￦{int(p*0.92):,} ~ ￦{int(p*0.95):,}
-- **손절가 (Stop-Loss)**: ￦{int(p*0.88):,}
+- **1차 매수 구간**: **￦{buy1_low:,} ~ ￦{buy1_high:,}** (현재가 부근 및 단기 지지 구간 분할 진입)
+- **2차 추가 매수**: **￦{buy2_low:,} ~ ￦{buy2_high:,}** (시장 변동성 확대 시 밸류에이션 하단 비중 확대)
+- **손절가 (Stop-Loss)**: **￦{stop_loss:,}** (52주 주요 지지선 이탈 및 펀더멘털 훼손 시 리스크 관리)
 """
 
 

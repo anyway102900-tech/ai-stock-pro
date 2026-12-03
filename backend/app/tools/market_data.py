@@ -211,9 +211,9 @@ def _is_krx_code(code: str) -> bool:
     return len(code) == 6 and code.isalnum() and any(c.isdigit() for c in code)
 
 
-def _fetch_wisereport_overview(code: str) -> Dict[str, str]:
-    """네이버 기업현황(Wisereport)에서 실제 기업 개요(설립/주력사업/자회사) 및 세부 업종명 추출"""
-    info = {"summary": "", "industry": ""}
+def _fetch_wisereport_overview(code: str) -> Dict[str, Any]:
+    """네이버 기업현황(Wisereport)에서 실제 기업 개요(설립/주력사업/자회사) 불릿 및 세부 업종명 추출"""
+    info: Dict[str, Any] = {"summary": "", "bullets": [], "industry": ""}
     try:
         url = f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}"
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=2.0)
@@ -221,12 +221,13 @@ def _fetch_wisereport_overview(code: str) -> Dict[str, str]:
             soup = BeautifulSoup(resp.text, "html.parser")
             bullets = [li.get_text(" ", strip=True) for li in soup.select(".cmp_comment li") if li.get_text(strip=True)]
             if bullets:
+                info["bullets"] = bullets
                 info["summary"] = " ".join(bullets)
             dts = [dt.get_text(" ", strip=True) for dt in soup.select(".cmp-table-cell.td0101 dl dt")]
             wics = next((d.replace("WICS :", "").strip() for d in dts if "WICS" in d), "")
             krx_ind = next((d.split(":", 1)[-1].strip() for d in dts if ("KOSPI :" in d or "KOSDAQ :" in d)), "")
             if krx_ind and wics and wics not in krx_ind:
-                info["industry"] = f"{krx_ind} (세부업종: {wics})"
+                info["industry"] = f"{krx_ind} · {wics}"
             elif krx_ind or wics:
                 info["industry"] = krx_ind or wics
     except Exception as e:
@@ -253,6 +254,7 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     dividend_yield = "N/A"
     foreign_rate = "N/A"
     company_summary = ""
+    company_bullets: List[str] = []
     sector_name  = "KRX 상장 주식"
 
     headers = {
@@ -357,6 +359,8 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     # ── 1.5차: 기업 개요 및 세부 업종 보강 (Wisereport 공식 기업현황) ──
     if not company_summary or sector_name.endswith("상장 주식"):
         wr = _fetch_wisereport_overview(code)
+        if wr.get("bullets"):
+            company_bullets = wr["bullets"]
         if not company_summary and wr.get("summary"):
             company_summary = wr["summary"]
         if wr.get("industry"):
@@ -434,6 +438,7 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
         "foreign_rate":         foreign_rate,
         "beta":                 "N/A",
         "company_summary":      company_summary,
+        "company_bullets":      company_bullets,
         "sector_name":          sector_name,
         "price_date":           datetime.now().strftime("%Y-%m-%d"),
         "timestamp":            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

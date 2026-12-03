@@ -82,13 +82,22 @@ def build_factcheck_context(market_data: Dict[str, Any], fin_data: Dict[str, Any
     stab_ins = fin_data.get("stability_insights", {})
     q_range = fin_data.get("quarter_range_label", "최근 4개 분기")
     ytd_line = f"\n- 당해연도 누적 실적 요약: {fin_data.get('ytd_summary')}" if fin_data.get("ytd_summary") else ""
+    yoy = fin_data.get("yoy_metrics", {})
+    yoy_line = (
+        f"\n- 직전 결산 전년 대비 증감률({yoy.get('year_pair')}): 매출액 {yoy.get('rev_yoy')} | "
+        f"영업이익 {yoy.get('op_yoy')} | 당기순이익 {yoy.get('net_yoy')} | 영업이익률 {yoy.get('opm_diff')} | ROE {yoy.get('roe_diff')}"
+        if yoy.get("year_pair") else ""
+    )
+    fin_narr_line = f"\n- 재무 흐름 핵심 진단: {fin_data.get('fin_narrative')}" if fin_data.get("fin_narrative") else ""
+    bullets = market_data.get("company_bullets") or []
+    bullets_text = "\n".join([f"  · {b}" for b in bullets]) if bullets else f"  · {summary_text}"
 
     return f"""
 [0. 🏢 기업 개요 및 사업 구조 (Wisereport & DART 공인 기업현황)]
 - 종목명 / 종목코드: {market_data.get('symbol')} ({market_data.get('ticker')})
 - 상장시장 및 세부 업종: {market_data.get('sector_name', '코스피/코스닥 상장')}
-- 공식 기업 개요 및 주력 사업:
-  {summary_text}
+- 공식 기업 개요 세부 항목:
+{bullets_text}
 
 [1. 공인 실시간 시세 및 밸류에이션 지표 - 한국거래소(KRX) & FnGuide (숫자 절대 변경 금지)]
 - 기준일자: {market_data.get('price_date')}
@@ -101,7 +110,7 @@ def build_factcheck_context(market_data: Dict[str, Any], fin_data: Dict[str, Any
 
 [2. DART 전자공시 & FnGuide 연간/누적 및 최근 4개 분기 공인 재무제표 (표에 그대로 반영)]
 - 연간 결산 및 당해연도 누적 공시 실적:
-{annual_text}{ytd_line}
+{annual_text}{yoy_line}{ytd_line}{fin_narr_line}
 
 - 최근 확정 4개 분기 실적 추이 ({q_range}):
 {quarter_text}

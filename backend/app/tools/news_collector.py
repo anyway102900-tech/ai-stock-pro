@@ -89,7 +89,28 @@ def fetch_whitelist_news(keyword: str, max_articles: int = 5, force_refresh: boo
     }
 
     def _norm_title(t: str) -> str:
-        return re.sub(r"[^가-힣A-Za-z0-9]", "", t)[:22]
+        t_std = t.replace("지난해", "작년").replace("전년대비", "전년비").replace("영업이익", "영업익").replace("억원", "억")
+        return re.sub(r"[^가-힣A-Za-z0-9]", "", t_std)[:24]
+
+    def _is_duplicate_issue(title: str, existing_list: List[Dict[str, Any]]) -> bool:
+        """동일 수치·키워드를 다룬 중복 보도 기사(예: 같은 날 실적공시 재탕 기사) 정밀 제거"""
+        norm = _norm_title(title)
+        if norm in seen_titles:
+            return True
+        nums = set(re.findall(r"\d+(?:\.\d+)?", title))
+        words = set(re.findall(r"[가-힣A-Za-z]{2,}", title.replace("지난해", "작년").replace("영업이익", "영업익")))
+        for ex in existing_list:
+            ex_t = ex.get("title", "")
+            ex_nums = set(re.findall(r"\d+(?:\.\d+)?", ex_t))
+            ex_words = set(re.findall(r"[가-힣A-Za-z]{2,}", ex_t.replace("지난해", "작년").replace("영업이익", "영업익")))
+            # 핵심 숫자가 2개 이상 완전히 겹치면(예: 253억, 146.5%) 동일 공시 중복 기사로 판정
+            if len(nums & ex_nums) >= 2:
+                return True
+            if words and ex_words:
+                jaccard = len(words & ex_words) / max(len(words | ex_words), 1)
+                if jaccard >= 0.55:
+                    return True
+        return False
 
     # ── 1차: 네이버 증권 종목 전용 공식 뉴스 REST API (최대 40건 스캔 후 종목명 정밀 필터링) ──
     if code and len(code) == 6 and any(c.isdigit() for c in code):
@@ -117,10 +138,9 @@ def fetch_whitelist_news(keyword: str, max_articles: int = 5, force_refresh: boo
                     if score < 0:
                         continue
 
-                    norm_t = _norm_title(clean_title)
-                    if norm_t in seen_titles:
+                    if _is_duplicate_issue(clean_title, candidates):
                         continue
-                    seen_titles.add(norm_t)
+                    seen_titles.add(_norm_title(clean_title))
 
                     link = (
                         it.get("mobileNewsUrl")
@@ -168,10 +188,9 @@ def fetch_whitelist_news(keyword: str, max_articles: int = 5, force_refresh: boo
                     if score < 30:
                         continue
 
-                    norm_t = _norm_title(clean_title)
-                    if norm_t in seen_titles:
+                    if _is_duplicate_issue(clean_title, candidates):
                         continue
-                    seen_titles.add(norm_t)
+                    seen_titles.add(_norm_title(clean_title))
 
                     pub_tag = item.find("pubdate") or item.find("pubDate")
                     pub_date = datetime.now().strftime("%Y-%m-%d")

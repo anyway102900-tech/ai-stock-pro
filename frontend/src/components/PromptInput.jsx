@@ -76,7 +76,7 @@ export default function PromptInput({ onExecute, isAnalyzing }) {
   };
 
   return (
-    <section className="glass-card" style={{ position: 'relative' }}>
+    <section className="glass-card prompt-card no-print" style={{ position: 'relative' }}>
       <div className="card-header-bar">
         <div className="card-title">
           <Search size={18} />

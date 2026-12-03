@@ -9,7 +9,7 @@ export default function ExecutionConsole({ logs = [], isAnalyzing }) {
   }, [logs]);
 
   return (
-    <section className="glass-card">
+    <section className="glass-card console-card no-print">
       <div className="card-header-bar">
         <div className="card-title">
           <Terminal size={18} />

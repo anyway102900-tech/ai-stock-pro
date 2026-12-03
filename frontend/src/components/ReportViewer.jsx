@@ -16,6 +16,7 @@ import {
 export default function ReportViewer({ 
   report, 
   sources = [], 
+  kpis = null,
   isAnalyzing, 
   onSaveReport, 
   isSaved = false 
@@ -110,16 +111,56 @@ export default function ReportViewer({
         )}
       </div>
 
-      {/* 인쇄 전용 헤더 */}
+      {/* 인쇄 전용 증권사 리서치 헤더 */}
       {report && (
         <div className="print-only-header">
-          <h1>AI 주식분석 PRO 팩트체크 리포트</h1>
-          <p>출력 일시: {new Date().toLocaleString()}</p>
-          <hr />
+          <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#1e3a8a', letterSpacing: '0.04em', marginBottom: '4px' }}>
+            EQUITY RESEARCH · 기업 종합 심층 분석 리포트
+          </div>
+          {kpis ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', borderBottom: '2px solid #0f172a', paddingBottom: '8px' }}>
+              <span style={{ fontSize: '1.45rem', fontWeight: 800, color: '#0f172a' }}>
+                {kpis.symbol} ({kpis.ticker})
+              </span>
+              <span style={{ fontSize: '0.82rem', color: '#475569' }}>
+                기준일: {kpis.price_date} | 업종: {kpis.sector}
+              </span>
+            </div>
+          ) : (
+            <hr />
+          )}
         </div>
       )}
 
       <div className="report-content">
+        {kpis && report && (
+          <div className="kpi-summary-strip">
+            <div className="kpi-cell">
+              <span className="kpi-label">현재가 ({kpis.change})</span>
+              <strong className="kpi-value">{kpis.price}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">시가총액</span>
+              <strong className="kpi-value">{kpis.market_cap}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">52주 최고 / 최저</span>
+              <strong className="kpi-value">{kpis.range_52w}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">PER / PBR</span>
+              <strong className="kpi-value">{kpis.per_pbr}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">ROE</span>
+              <strong className="kpi-value">{kpis.roe}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">배당수익률 (DPS)</span>
+              <strong className="kpi-value">{kpis.dividend}</strong>
+            </div>
+          </div>
+        )}
         {isAnalyzing && !report && (
           <div style={{ padding: '20px 0' }}>
             <div className="skeleton-line" style={{ width: '45%' }}></div>

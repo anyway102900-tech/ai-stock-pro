@@ -290,12 +290,47 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
                 # 분기 실적도 없고 컨센서스도 N/A인 빈 행은 제거하여 표 오염 방지
                 annual_table.pop()
 
-    # ── 4. 듀퐁 분석 및 실측 재무 안정성 지표 산출 ──
-    # 듀퐁 분해는 TTM/연간 기준 정합성을 위해 최근 온기 결산(2025년)을 우선하되 최신 분기 건전성을 병행 반영
+    # ── 4. 전년 대비(YoY) 실적 증감률 & 심층 재무 스토리텔링 생성 ──
     full_year_records = [
         item for item in annual_table
         if item.get("revenue") != "N/A" and not item.get("is_consensus") and not item.get("is_ytd")
     ]
+    yoy_metrics = {
+        "year_pair": "",
+        "rev_yoy": "N/A",
+        "op_yoy": "N/A",
+        "net_yoy": "N/A",
+        "opm_diff": "N/A",
+        "roe_diff": "N/A",
+    }
+    if len(full_year_records) >= 2:
+        prev_yr = full_year_records[-2]
+        curr_yr = full_year_records[-1]
+        yoy_metrics["year_pair"] = f"{prev_yr['year']}→{curr_yr['year']}"
+
+        def _calc_yoy(prev_s: str, curr_s: str) -> str:
+            pv, cv = _parse_num(prev_s), _parse_num(curr_s)
+            if pv is not None and cv is not None:
+                if pv < 0 < cv:
+                    return "흑자전환"
+                if pv > 0 and cv < 0:
+                    return "적자전환"
+                if pv > 0:
+                    return f"{((cv - pv) / pv * 100.0):+.1f}%"
+            return "N/A"
+
+        def _calc_pp(prev_s: str, curr_s: str) -> str:
+            pv, cv = _parse_num(prev_s), _parse_num(curr_s)
+            if pv is not None and cv is not None:
+                return f"{(cv - pv):+.2f}%p"
+            return "N/A"
+
+        yoy_metrics["rev_yoy"] = _calc_yoy(prev_yr["revenue"], curr_yr["revenue"])
+        yoy_metrics["op_yoy"] = _calc_yoy(prev_yr["op_income"], curr_yr["op_income"])
+        yoy_metrics["net_yoy"] = _calc_yoy(prev_yr["net_income"], curr_yr["net_income"])
+        yoy_metrics["opm_diff"] = _calc_pp(prev_yr["op_margin"], curr_yr["op_margin"])
+        yoy_metrics["roe_diff"] = _calc_pp(prev_yr["roe"], curr_yr["roe"])
+
     latest_balance_rec = confirmed_quarters[-1] if confirmed_quarters else (full_year_records[-1] if full_year_records else None)
     dupont_base_rec = full_year_records[-1] if full_year_records else latest_balance_rec
 
@@ -353,6 +388,32 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
         stability.get("reserve_ratio", "N/A")
     )
 
+    # 심층 재무 내러티브 자동 생성 (결산 YoY + 누적 흐름 + 부채비율 변화)
+    fin_narrative_parts = []
+    if len(full_year_records) >= 2:
+        c_yr = full_year_records[-1]
+        p_yr = full_year_records[-2]
+        fin_narrative_parts.append(
+            f"{c_yr['year']} 결산 기준 매출액 {c_yr['revenue']}(전년 대비 {yoy_metrics['rev_yoy']}), "
+            f"영업이익 {c_yr['op_income']}({yoy_metrics['op_yoy']}), 당기순이익 {c_yr['net_income']}({yoy_metrics['net_yoy']})을 기록했으며, "
+            f"영업이익률은 {p_yr['op_margin']}에서 {c_yr['op_margin']}({yoy_metrics['opm_diff']})로 변동했습니다."
+        )
+    if ytd_summary:
+        fin_narrative_parts.append(f"당해연도 역시 {ytd_summary}을 기록하며 견조한 영업 흐름을 이어가고 있습니다.")
+    if full_year_records and confirmed_quarters:
+        prev_debt = _parse_num(full_year_records[-1].get("debt_ratio", ""))
+        curr_debt = _parse_num(confirmed_quarters[-1].get("debt_ratio", ""))
+        if prev_debt is not None and curr_debt is not None:
+            diff_d = curr_debt - prev_debt
+            direction = f"{abs(diff_d):.1f}%p 낮아지며 재무건전성이 개선" if diff_d < -1.0 else (
+                f"{diff_d:.1f}%p 상승하여 모니터링이 필요" if diff_d > 5.0 else "안정적인 수준을 유지"
+            )
+            fin_narrative_parts.append(
+                f"재무건전성 측면에서는 {full_year_records[-1]['year']} 말 부채비율 {prev_debt:.1f}%에서 "
+                f"최신 분기 말 {curr_debt:.1f}%로 {direction}되었습니다."
+            )
+    fin_narrative = " ".join(fin_narrative_parts)
+
     result = {
         "symbol": symbol_or_name,
         "ticker": code,
@@ -360,6 +421,8 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
         "quarterly_table": recent_4q,
         "quarter_range_label": quarter_range_label,
         "ytd_summary": ytd_summary,
+        "yoy_metrics": yoy_metrics,
+        "fin_narrative": fin_narrative,
         "dps_history": " → ".join(dps_history[-3:]) if dps_history else "N/A",
         "revenue_cagr_3y": cagr["revenue"],
         "op_income_cagr_3y": cagr["op_income"],
