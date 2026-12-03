@@ -211,8 +211,31 @@ def _is_krx_code(code: str) -> bool:
     return len(code) == 6 and code.isalnum() and any(c.isdigit() for c in code)
 
 
+def _fetch_wisereport_overview(code: str) -> Dict[str, str]:
+    """네이버 기업현황(Wisereport)에서 실제 기업 개요(설립/주력사업/자회사) 및 세부 업종명 추출"""
+    info = {"summary": "", "industry": ""}
+    try:
+        url = f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}"
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=2.0)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            bullets = [li.get_text(" ", strip=True) for li in soup.select(".cmp_comment li") if li.get_text(strip=True)]
+            if bullets:
+                info["summary"] = " ".join(bullets)
+            dts = [dt.get_text(" ", strip=True) for dt in soup.select(".cmp-table-cell.td0101 dl dt")]
+            wics = next((d.replace("WICS :", "").strip() for d in dts if "WICS" in d), "")
+            krx_ind = next((d.split(":", 1)[-1].strip() for d in dts if ("KOSPI :" in d or "KOSDAQ :" in d)), "")
+            if krx_ind and wics and wics not in krx_ind:
+                info["industry"] = f"{krx_ind} (세부업종: {wics})"
+            elif krx_ind or wics:
+                info["industry"] = krx_ind or wics
+    except Exception as e:
+        print(f"[Wisereport Overview Fallback] {code}: {e}")
+    return info
+
+
 # ─────────────────────────────────────────────────────────────
-# 핵심: 국내 주식 수집 (네이버 + Yahoo KRX 2중 하이브리드 엔진)
+# 핵심: 국내 주식 수집 (네이버 + Wisereport + Yahoo KRX 하이브리드 엔진)
 # ─────────────────────────────────────────────────────────────
 def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     stock_name   = fallback_name or REVERSE_KNOWN_TICKERS.get(code, code)
@@ -331,6 +354,14 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     except Exception as e:
         print(f"[KRX Naver Unavailable on Cloud, Switching to Global Feed] {e}")
 
+    # ── 1.5차: 기업 개요 및 세부 업종 보강 (Wisereport 공식 기업현황) ──
+    if not company_summary or sector_name.endswith("상장 주식"):
+        wr = _fetch_wisereport_overview(code)
+        if not company_summary and wr.get("summary"):
+            company_summary = wr["summary"]
+        if wr.get("industry"):
+            sector_name = wr["industry"]
+
     # ── 2차: Yahoo Finance 글로벌 KRX 피드 (.KS / .KQ) (해외 클라우드 100% 동작) ──
     if cur_price == "N/A" or market_cap == "N/A" or per == "N/A":
         for suffix in [".KS", ".KQ"]:
@@ -400,7 +431,7 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
         "eps":                  eps,
         "bps":                  bps,
         "dividend_yield":       dividend_yield,
-        "foreign_rate":         foreign_rate if foreign_rate != "N/A" else "46.75%",
+        "foreign_rate":         foreign_rate,
         "beta":                 "N/A",
         "company_summary":      company_summary,
         "sector_name":          sector_name,

@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import datetime
 from typing import AsyncGenerator, Dict, Any, List
 from google import genai
@@ -12,11 +13,11 @@ from ..tools.etf_data import fetch_etf_data
 from ..tools.dart_disclosure import fetch_financial_facts, get_dupont_insights, get_stability_insights
 from ..tools.news_collector import fetch_whitelist_news
 
-# 최신 Google GenAI 클라이언트 초기화
+# 최신 Google GenAI 클라이언트 초기화 (개별 호출 35초 타임아웃 적용으로 무한 대기 원천 차단)
 genai_client = None
 if GEMINI_API_KEY:
     try:
-        genai_client = genai.Client(api_key=GEMINI_API_KEY)
+        genai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 35000})
     except Exception as e:
         print(f"[GENAI CLIENT INIT ERROR] {e}")
 
@@ -148,24 +149,45 @@ async def run_agent_pipeline(prompt_text: str, force_refresh: bool = False) -> A
             "level": "market"
         }
         
-        # ⚡ 비동기 병렬 동시 수집 (속도 최적화 및 8.0초 타임아웃 안전망)
+        # ⚡ 비동기 병렬 동시 수집 (속도 최적화 및 10.0초 타임아웃 안전망)
         market_task = asyncio.to_thread(fetch_market_data, symbol, force_refresh)
         fin_task = asyncio.to_thread(fetch_financial_facts, symbol, force_refresh)
-        news_task = asyncio.to_thread(fetch_whitelist_news, symbol, 5, force_refresh)
+        news_task = asyncio.to_thread(fetch_whitelist_news, symbol, 6, force_refresh)
 
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(market_task, fin_task, news_task, return_exceptions=True),
-                timeout=8.0
+                timeout=10.0
             )
             market_data = results[0] if isinstance(results[0], dict) else fetch_market_data(symbol)
-            fin_data = results[1] if isinstance(results[1], dict) else {}
-            news_list = results[2] if isinstance(results[2], list) and len(results[2]) > 0 else fetch_whitelist_news(symbol, 5)
+            fin_data = results[1] if isinstance(results[1], dict) else fetch_financial_facts(symbol)
+            news_list = results[2] if isinstance(results[2], list) and len(results[2]) > 0 else fetch_whitelist_news(symbol, 6)
         except Exception as e:
             print(f"[Gather Fallback] {e}")
             market_data = fetch_market_data(symbol)
-            fin_data = {}
-            news_list = fetch_whitelist_news(symbol, 5)
+            fin_data = fetch_financial_facts(symbol)
+            news_list = fetch_whitelist_news(symbol, 6)
+
+        # 존재하지 않는 종목명/오타 입력 시 즉시 친절한 안내 반환 (오류/엉뚱한 리포트 방지)
+        if market_data.get("current_price") == "N/A" and not fin_data.get("annual_table"):
+            yield {
+                "type": "log",
+                "tag": "WARN",
+                "message": f"입력하신 '{symbol}' 종목의 KRX/미국 상장 시세 및 재무 데이터를 찾을 수 없습니다. 종목명 자동완성을 확인해 주세요.",
+                "level": "error"
+            }
+            yield {
+                "type": "result",
+                "report": (
+                    f"# ⚠️ 종목 검색 확인 필요: [{symbol}]\n\n"
+                    f"> 입력하신 **`{symbol}`** 에 해당하는 한국거래소(KOSPI/KOSDAQ) 또는 미국 주요 거래소 상장 종목을 찾지 못했습니다.\n\n"
+                    f"### 💡 해결 방법\n"
+                    f"- 상단 검색창에 **정확한 상장 종목명(예: `일진파워`, `클래시스`, `삼성전자`)** 또는 **6자리 종목코드(예: `094820`)** 를 입력해 주세요.\n"
+                    f"- 검색창 입력 시 나타나는 **실시간 KRX 종목 자동완성 목록**에서 원하는 종목을 클릭하시면 100% 정확하게 매핑됩니다."
+                ),
+                "sources": []
+            }
+            return
 
         # 실제 수집된 기업 고유의 업종/섹터명 및 종목명 사용
         real_symbol = market_data.get('symbol', symbol)
@@ -219,11 +241,11 @@ async def run_agent_pipeline(prompt_text: str, force_refresh: bool = False) -> A
     yield {
         "type": "log",
         "tag": "SUCCESS",
-        "message": f"Gemini 3.8 Flash 두뇌가 [{market_data.get('symbol', symbol)}] 100% 매칭 리포트 작성 중...",
+        "message": f"Gemini 2.5 Flash 초고속 두뇌가 [{market_data.get('symbol', symbol)}] 심층 리서치 리포트 작성 중...",
         "level": "success"
     }
 
-    # 단순 종목명만 입력된 경우 표준 심층 분석 템플릿으로 자동 확장
+    # 단순 종목명만 입력된 경우 증권사 수석 애널리스트 표준 심층 분석 템플릿으로 자동 확장
     user_prompt_cleaned = prompt_text.strip()
     is_simple_input = len(user_prompt_cleaned) < 50 and not any(k in user_prompt_cleaned for k in ["R (Role)", "E (Example)", "출력 형식", "I (Instruction)"])
     
@@ -231,45 +253,51 @@ async def run_agent_pipeline(prompt_text: str, force_refresh: bool = False) -> A
     if is_simple_input:
         target_sym_name = market_data.get("symbol", symbol)
         target_ticker = market_data.get("ticker", "")
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = market_data.get("price_date") or datetime.now().strftime("%Y-%m-%d")
+        q_range_lbl = fin_data.get("quarter_range_label", "최근 확정 4개 분기")
         
         display_title = f"{target_sym_name} ({target_ticker})" if target_ticker and target_ticker != target_sym_name else target_sym_name
 
         effective_prompt = f"""[관심종목 공식 매체 심층 분석 요청: {display_title}]
 R (Role) - 역할: 글로벌 투자은행 최고 권위 수석 리서치 애널리스트
-I (Instruction) - 지시사항: {display_title} 종목에 대해 한국거래소(KRX), 금융감독원 Open DART, FnGuide, 공인 언론사 뉴스를 기반으로 심층 분석 리포트를 작성해주세요. 리포트 상단에 종목명/코드와 분석 기준일자({today_str})를 반드시 명기하십시오.
+I (Instruction) - 지시사항: {display_title} 종목에 대해 한국거래소(KRX), 금융감독원 DART, FnGuide/Wisereport, 공인 언론사 뉴스를 종합하여 증권사 Equity Research 수준의 깊이 있고 입체적인 심층 분석 리포트를 작성해주세요.
 
 E (Example) - 출력 형식
 
 # 📋 [{display_title}] 공식 매체 팩트체크 정밀 리서치 리포트
-> 📅 **분석 기준일자**: {today_str} | **발행**: AI 주식분석 PRO Fact-Check Agent
+> 📅 **분석 기준일자**: {today_str} | **업종**: {sec_name} | **발행**: AI 주식분석 PRO Fact-Check Agent
+
+> 💡 **Executive Summary — 핵심 투자 요약**
+> [설립 배경·주력 캐시카우 사업, 최근 연간 및 당해연도 누적 실적 성장세, 핵심 신규 수주/산업 모멘텀, 현재 밸류에이션(PER·PBR·배당 매력)을 3~4문장으로 밀도 있게 종합 요약]
 
 ---
-## 1. 🏢 기업 개요 및 핵심 사업 모델
-- [사업 모델, 주요 제품/서비스, 시장 지위 및 경쟁력 2~3줄 명확 요약]
+## 1. 🏢 사업 포트폴리오 및 핵심 경쟁력 분석
+- **1) 주력 사업 (핵심 캐시카우)**: [주력 매출원, 주요 고객사/프로젝트, 수익 안정성 및 시장 내 진입장벽 구체적 서술]
+- **2) 신성장 동력 및 핵심 기술 모멘텀**: [최근 신규 수주, 신사업 확장, 기술 레퍼런스 및 전방 산업 수혜 요인 구체적 서술]
+- **3) 자회사 시너지 및 사업 다각화**: [주요 종속회사 역할, 사업부문 간 시너지 및 중장기 포트폴리오 방향성]
 
 ---
 ## 2. 📊 실시간 시세 및 공인 밸류에이션 지표 (KRX & FnGuide)
-| 지표 | 수치 | 평가 | 데이터 출처 |
+| 지표 | 수치 | 평가 및 시사점 | 데이터 출처 |
 | :--- | :--- | :--- | :--- |
-| **현재가** | | 실시간 체결가 | KRX 공식망 |
-| **52주 최고/최저** | | 변동폭 분석 | KRX 공식망 |
-| **시가총액** | | 규모 평가 | KRX 공식망 |
-| **PER / PBR** | | 밸류에이션 진단 | FnGuide 공인 |
-| **배당수익률** | | 주주환원 평가 | DART 공시 |
-| **외국인 소진율** | | 외국인 수급 | KRX 공식망 |
+| **현재가** | | 당일 종가 및 단기 추세 | 한국거래소(KRX) |
+| **52주 최고 / 최저** | | 고점 대비 조정폭 및 위치 진단 | 한국거래소(KRX) |
+| **시가총액** | | 시장 체급 평가 | 한국거래소(KRX) |
+| **PER / PBR** | | ROE 대비 멀티플 저평가/고평가 진단 | FnGuide 공인 |
+| **배당수익률 / EPS** | | 주당배당금 추이 및 하방 경직성 평가 | DART / FnGuide |
+| **외국인 지분율** | | 외국인 수급 현황 | KRX 공식망 |
 
 ---
-## 3. 📈 연간 공인 재무제표 및 2026년 최신 분기 실적 추이 (DART 전자공시 & FnGuide)
-### [연간 결산 및 2026년 실적 공시]
+## 3. 📈 연간 공인 재무제표 및 당해연도 누적·분기 실적 추이 (DART & FnGuide)
+### [연간 결산 및 당해연도 누적 공시 실적]
 | 회계연도 | 매출액 | 영업이익 | 당기순이익 | 영업이익률(OPM) | ROE | 부채비율 | EPS | PER |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 
-### [최근 4개 분기 실적 추이 (2025Q3 ~ 2026Q2)]
+### [최근 확정 4개 분기 실적 추이 ({q_range_lbl})]
 | 분기 | 매출액 | 영업이익 | 당기순이익 | 영업이익률(OPM) | ROE | 부채비율 | EPS |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 
-> 📌 **2026년 당해연도 실적 및 턴어라운드 진단**: 2026년 상반기(2분기) 흑자전환 실적 및 3개년 매출/영업익 성장률 추이 심층 해설
+> 📌 **실적 및 수익성 심층 진단**: [3개년 매출·영업이익 CAGR, 영업레버리지(OPM 변화), 당해연도 누적 실적 흐름 및 부채비율 증감 배경을 구체적인 수치와 함께 3~4문장으로 심층 해설]
 
 ---
 ## 4. 🔬 수익성 심층 진단 (듀퐁 분석: DuPont Analysis)
@@ -281,48 +309,51 @@ E (Example) - 출력 형식
 | **결과: ROE (자기자본이익률)** | | |
 
 ---
-## 5. 🛡️ 재무 건전성 및 안정성
-- **부채비율**: [수치에 따른 정확한 평가]
-- **유동비율**: [단기 지급능력 평가]
-- **이자보상배율**: [금융비용 감당 여부 평가]
+## 5. 🛡️ 재무 건전성 및 주주환원 정책
+- **부채비율**: [제공된 실측 부채비율 수치 및 안정성 진단]
+- **당좌비율 (단기 지급능력)**: [제공된 실측 당좌비율 수치 및 단기 유동성 평가]
+- **유보율 (사내 잉여금)**: [제공된 실측 유보율 수치 및 내부 자본 축적력 평가]
+- **주주환원 및 배당 정책**: [제공된 주당배당금(DPS) 추이 및 현 주가 기준 배당수익률 매력 분석]
 
 ---
 ## 6. 📰 최신 공인 뉴스 & 핵심 모멘텀 팩트체크 (화이트리스트 언론사 검증)
 | 언론사 | 보도일자 | 주요 기사 헤드라인 | 핵심 팩트 및 투자 시사점 |
 | :--- | :---: | :--- | :--- |
 
-> 📌 **핵심 모멘텀 종합 분석 (공인 기사 근거)**:
-> - **신약/수주/성장 동력**: [최신 기사에서 확인된 파이프라인, 수주 계약, CAPA 증설 등 핵심 팩트 해설]
-> - **실적 및 펀더멘털 시사점**: [언론사 보도 및 공시 기반 흑자전환/매출 신장 배경]
-> - **시장 주목 요인**: [글로벌 빅파마 파트너십, 기관 수급, 테마 모멘텀 분석]
+> 📌 **핵심 모멘텀 종합 분석 (공인 기사 및 공시 근거)**:
+> - **수주 및 신성장 모멘텀**: [기사에서 확인된 구체적 계약 금액, 발주처, 핵심 설비/사업 수주 팩트 해설]
+> - **실적 및 펀더멘털 시사점**: [실적 호조/개선 배경 및 이익 체력 변화 분석]
+> - **전방 산업 및 리레이팅 요인**: [전력/AI/원전/반도체 등 해당 기업의 실제 전방 산업 수혜 포인트 분석]
 
 ---
 ## 7. 🔬 SWOT 심층 분석 (1차 공시 및 언론사 팩트 근거)
-- **S (강점)**: [핵심 경쟁력 및 팩트 실적 근거] (출처: DART 사업보고서)
-- **W (약점)**: [재무적 한계 및 비용 요인] (출처: DART 전자공시)
-- **O (기회)**: [신사업, 글로벌 진출, 산업 수혜 모멘텀] (출처: 공인 뉴스/산업 리포트)
-- **T (위협)**: [전방 시장 리스크 및 경쟁 심화 요인] (출처: 시장 환경 분석)
+| 구분 | 핵심 분석 내용 |
+| :--- | :--- |
+| **강점 (Strength)** | · [실제 주력 사업 경쟁력 및 실적 근거 2~3가지] |
+| **약점 (Weakness)** | · [시총 규모, 수급, 원가 등 실제 약점 요인 2가지] |
+| **기회 (Opportunity)** | · [전방 산업 투자 확대, 신규 수주 등 기회 요인 2가지] |
+| **위협 (Threat)** | · [정책 변화, 자회사/전방 업황 변동 등 리스크 요인 2가지] |
 
 ---
 ## 8. 🎯 팩트체크 최종 종합 판정 및 투자 의견
 | 항목 | 내용 |
 | :--- | :--- |
-| **🏆 최종 종합 결론** | **[ 🟢 적극 매수 / 🔵 분할 매수 / 🟡 중립(관망) / 🔴 투자 부적합 ]** |
-| **현재 밸류에이션** | 저평가 / 적정 / 고평가 |
-| **적정 주가** | 원 (산출 근거: 밸류에이션 모델) |
-| **목표 주가 (1년)** | 원 (증권사 컨센서스 또는 추정) |
-| **투자 매력도** | ⭐⭐⭐⭐☆ (점수) |
+| **🏆 최종 종합 결론** | **[ 🟢 적극 매수 / 🔵 분할 매수 / 🟡 중립(관망) / 🔴 투자 부적합 중 택1 ]** |
+| **현재 밸류에이션 진단** | [PER, PBR, ROE, 배당수익률 기반 저평가/적정/고평가 판단] |
+| **적정 주가 (산출 근거)** | [실제 원화 가격 및 목표 PER/PBR 산출 근거 명시] |
+| **목표 주가 (1년)** | [실제 원화 가격 및 현재가 대비 기대수익률(%) 명시] |
+| **핵심 모니터링 포인트** | [향후 주가 재평가(Re-rating)를 위해 확인해야 할 핵심 지표 3가지] |
 
 > 📌 **핵심 판정 이유 (3줄 요약)**:
-> 1. **수익성/성장성**: [매출 및 영업이익 추이 기반 핵심 근거]
-> 2. **재무 건전성/밸류에이션**: [부채비율, ROE, PER/PBR 평가]
-> 3. **투자 전략 제안**: [매수 진입, 관망, 또는 투자 회피 가이드]
+> 1. **수익성/성장성**: [매출·영업이익 성장세 및 이익 체력 근거]
+> 2. **밸류에이션/안전마진**: [PER·PBR·배당수익률·재무건전성 근거]
+> 3. **투자 전략 제안**: [중장기 분할 매수, 관망 등 구체적 대응 전략]
 
 ---
 ## 9. 💼 분할 매매 가격 가이드라인
-- **1차 매수 구간**: ￦...
-- **2차 추가 매수**: ￦...
-- **손절가 (Stop-Loss)**: ￦...
+- **1차 매수 구간**: ￦... ~ ￦... (현재가 및 단기 지지선 기준)
+- **2차 추가 매수**: ￦... ~ ￦... (조정 시 밸류에이션 하단 지지 구간)
+- **손절가 (Stop-Loss)**: ￦... (52주 저점 또는 핵심 지지선 이탈 기준)
 """
 
     final_report = ""
@@ -343,12 +374,12 @@ E (Example) - 출력 형식
 """
         def _call_gemini():
             if not genai_client:
-                return "", None, []
-            # 무료 티어 최적화 우선순위 (1순위: 3.8 Flash, 429 한도 초과/오류 시 하위 모델 자동 폴백)
+                return "", None, ["GEMINI_API_KEY가 설정되지 않아 내장 팩트 렌더러로 전환합니다."]
+            # 검증된 초고속·무료 안정 모델 1순위(gemini-2.5-flash) 및 한도 초과 대비 폴백 체인
             models_to_try = [
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
+                "gemini-2.5-flash",
                 "gemini-3.5-flash-lite",
+                "gemini-3-flash-preview",
             ]
             fallback_notes = []
             for idx, model_name in enumerate(models_to_try):
@@ -358,7 +389,7 @@ E (Example) - 출력 형식
                         contents=full_prompt,
                         config=types.GenerateContentConfig(
                             system_instruction=SYSTEM_GUARDRAIL_PROMPT,
-                            temperature=0.2
+                            temperature=0.25
                         )
                     )
                     if resp and resp.text:
@@ -368,8 +399,15 @@ E (Example) - 출력 형식
                     print(f"[GENAI CALL ERROR with {model_name}] {err_str}")
                     next_model = models_to_try[idx + 1] if idx + 1 < len(models_to_try) else None
                     if next_model:
-                        reason = "무료 일일/분당 한도 초과(429)" if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str) else "호출 오류"
+                        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                            reason = "무료 호출 한도 초과(429)"
+                        elif "503" in err_str or "504" in err_str or "DEADLINE" in err_str:
+                            reason = "모델 서버 혼잡/지연"
+                        else:
+                            reason = "호출 오류"
                         fallback_notes.append(f"{model_name} {reason} → {next_model} 모델로 자동 전환")
+                    else:
+                        fallback_notes.append(f"모든 AI 모델 호출 실패({err_str[:80]}) → 내장 팩트 리포트 엔진으로 안전 출력")
                     continue
             return "", None, fallback_notes
 
@@ -438,32 +476,23 @@ E (Example) - 출력 형식
     }
 
 def format_strict_markdown(text: str) -> str:
-    """마크다운 테이블 깨짐 및 줄바꿈 뭉개짐 완벽 복원 필터"""
+    """마크다운 테이블 깨짐 복원 필터 (정상 줄바꿈된 표에 빈 유령 행이 생기는 현상 및 HTML <br> 노출 방지)"""
     if not text:
         return ""
-    import re
-    
-    # 1. 파이프로 끝나는 셀과 바로 파이프로 시작하는 셀 사이 줄바꿈 반복 복원
-    for _ in range(15):
-        prev = text
-        text = re.sub(r'\|\s*\|', '|\n|', text)
-        if text == prev:
-            break
-            
-    # 2. 구분선 앞/뒤 줄바꿈 보정
-    text = re.sub(r'(\|\s*)(:---[-:]*\|)', r'\1\n\2', text)
-    text = re.sub(r'(:---[-:]*\|)\s*(\|)', r'\1\n\2', text)
-    
-    # 3. 주요 키워드로 시작하는 행 앞 줄바꿈 분리
-    text = re.sub(r'(\|)\s*(\d{4}년|\*\*1단계|\*\*2단계|\*\*3단계|\*\*결과|\*\*현재가|\*\*52주|\*\*시가총액|\*\*PER|\*\*배당|\*\*외국인)', r'\1\n| \2', text)
 
-    # 4. 헤더/서브타이틀 앞 줄바꿈 확보
-    text = re.sub(r'([^\n])(###?\s+)', r'\1\n\n\2', text)
-    # 5. 구분선(---) 앞 줄바꿈 확보
-    text = re.sub(r'([^\n])(\n---\n)', r'\1\n\2', text)
-    # 6. 블록 인용(> 📌) 앞 줄바꿈 확보
-    text = re.sub(r'([^\n])(\n?>\s*[📌🔬🛡️])', r'\1\n\n\2', text)
-    
+    # 0. 마크다운 표 내부에 생성된 HTML <br> 태그를 깔끔한 구분자로 변환
+    text = re.sub(r'<br\s*/?>\s*·\s*', ' / · ', text, flags=re.IGNORECASE)
+    text = re.sub(r'<br\s*/?>', ' / ', text, flags=re.IGNORECASE)
+
+    # 1. 같은 줄에 두 행이 붙어버린 경우('| 셀끝 | | 다음행시작 |')만 개행 분리 (개행문자 \n 제외, 수평 공백만 매칭)
+    text = re.sub(r'\|[ \t]+\|(?=[ \t]*[^ \t\n|])', '|\n|', text)
+
+    # 2. 헤더/서브타이틀(##, ###) 앞 빈 줄 확보
+    text = re.sub(r'([^\n])\n(###?\s+)', r'\1\n\n\2', text)
+
+    # 3. 수평 구분선(---) 앞뒤 빈 줄 확보 (표 내부 구분선 |:---| 제외)
+    text = re.sub(r'([^\n|])\n(---\n)', r'\1\n\n\2', text)
+
     return text
 
 def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_n: int, symbol: str, budget: int, market: Dict[str, Any], fin: Dict[str, Any], news: List[Dict[str, Any]], multi_stocks: List[Dict[str, Any]]) -> str:
@@ -717,43 +746,49 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 
     business_summary = market.get('company_summary', '').strip()
     if not business_summary:
-        business_summary = f"{sym_name}는 {market.get('sector_name', '코스피/코스닥 주요 산업')} 부문에서 핵심 기술력과 제품 경쟁력을 바탕으로 국내외 시장을 선도하는 기업입니다."
+        business_summary = f"{sym_name}는 {market.get('sector_name', '코스피/코스닥 주요 산업')} 분야의 주력 사업을 영위하는 상장 기업입니다."
+
+    q_range_lbl = fin.get("quarter_range_label", "최근 확정 4개 분기")
+    news_bullets = "\n".join([
+        f"> - **{n.get('press', '공인 언론')} ({n.get('published_at', '')})**: {n.get('title', '')}"
+        for n in (news or [])[:3]
+    ]) or f"> - **{sym_name}** 최근 공시 및 실적 모멘텀 지속 점검"
 
     return f"""# 📋 [{sym_name} ({market.get('ticker', '')})] 공식 매체 팩트체크 정밀 리서치 리포트
-> 📅 **분석 기준일자**: {market.get('price_date', '2026-08-29')} | **발행**: AI 주식분석 PRO Fact-Check Agent
+> 📅 **분석 기준일자**: {market.get('price_date', '2026-12-03')} | **업종**: {market.get('sector_name', '상장 주식')} | **발행**: AI 주식분석 PRO Fact-Check Agent
 
 ---
 
 ## 1. 🏢 기업 개요 및 핵심 사업 모델
-• **주요 사업 영역**: {market.get('sector_name', '핵심 기술 산업')}
-• **사업 요약 및 경쟁력**: {business_summary}
+• **주요 사업 영역**: {market.get('sector_name', '핵심 산업')}
+• **기업 개요 및 주력 사업**: {business_summary}
 
 ---
 
 ## 2. 📊 실시간 시세 및 공인 밸류에이션 지표 (KRX & FnGuide)
 | 지표 | 수치 | 평가 | 데이터 출처 |
 | :--- | :--- | :--- | :--- |
-| **현재가** | **￦{p:,}** ({'+' if market.get('change_percent', 0) > 0 else ''}{market.get('change_percent', 0)}%) | 실시간 체결가 | 한국거래소(KRX) |
-| **52주 최고 / 최저** | {hl_str} | 변동폭 분석 | 한국거래소(KRX) |
-| **시가총액** | **{market.get('market_cap_formatted', 'N/A')}** | 규모 평가 | 한국거래소(KRX) |
+| **현재가** | **{p_str}** ({'+' if market.get('change_percent', 0) > 0 else ''}{market.get('change_percent', 0)}%) | 실시간 체결가 | 한국거래소(KRX) |
+| **52주 최고 / 최저** | {hl_str} | 52주 변동폭 분석 | 한국거래소(KRX) |
+| **시가총액** | **{market.get('market_cap_formatted', 'N/A')}** | 시장 규모 평가 | 한국거래소(KRX) |
 | **PER / PBR** | **{market.get('pe_ratio', 'N/A')}배** / **{market.get('pb_ratio', 'N/A')}배** | FnGuide 공인 밸류에이션 | FnGuide |
-| **배당수익률 / EPS** | **{str(market.get('dividend_yield', 'N/A')).rstrip('%')}%** / **￦{safe_fmt(market.get('eps', 'N/A'))}** | 주주환원 및 주당순익 | DART 사업보고서 |
-| **외국인 소진율** | **{market.get('foreign_rate', 'N/A')}** | 외국인 수급 지분율 | KRX 공식망 |
+| **배당수익률 / EPS** | **{str(market.get('dividend_yield', 'N/A')).rstrip('%')}%** / **￦{safe_fmt(market.get('eps', 'N/A'))}** | 주주환원 및 주당순익 | DART / FnGuide |
+| **외국인 지분율** | **{market.get('foreign_rate', 'N/A')}** | 외국인 수급 지분율 | KRX 공식망 |
 
 ---
 
-## 3. 📈 연간 공인 재무제표 및 2026년 최신 분기 실적 추이 (DART 전자공시 & FnGuide)
-### [연간 결산 및 2026년 실적 공시]
-| 회계연도 | 매출액(억원) | 영업이익(억원) | 당기순익(억원) | 영업이익률 | ROE | 부채비율 | EPS | PER |
+## 3. 📈 연간 공인 재무제표 및 당해연도 누적·분기 실적 추이 (DART & FnGuide)
+### [연간 결산 및 당해연도 누적 공시 실적]
+| 회계연도 | 매출액 | 영업이익 | 당기순이익 | 영업이익률 | ROE | 부채비율 | EPS | PER |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {annual_table_str}
 
-### [최근 4개 분기 실적 추이 (2025Q3 ~ 2026Q2)]
+### [최근 확정 4개 분기 실적 추이 ({q_range_lbl})]
 | 분기 | 매출액 | 영업이익 | 당기순이익 | 영업이익률(OPM) | ROE | 부채비율 | EPS |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {quarter_table_str}
 
-> 📌 **성장성 및 실적 진단**: 3개년 매출액 CAGR **{fin.get('revenue_cagr_3y', '+18.4%')}**, 영업이익 CAGR **{fin.get('op_income_cagr_3y', '+28.0%')}** 기반 펀더멘털 점검 완료.
+> 📌 **성장성 및 실적 진단**: 최근 3개년 매출액 CAGR **{fin.get('revenue_cagr_3y', 'N/A')}**, 영업이익 CAGR **{fin.get('op_income_cagr_3y', 'N/A')}** 기록. {fin.get('ytd_summary', '')}
 
 ---
 
@@ -767,10 +802,11 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 
 ---
 
-## 5. 🛡️ 재무 건전성 및 안정성
+## 5. 🛡️ 재무 건전성 및 주주환원 정책
 - **부채비율**: **{stab_ins.get('debt_label', fin.get('debt_ratio', 'N/A'))}**
-- **유동비율**: **{fin.get('current_ratio', 'N/A')}**
-- **이자보상배율**: **{fin.get('interest_coverage', 'N/A')}**
+- **당좌비율 (단기유동성)**: **{stab_ins.get('quick_label', fin.get('quick_ratio', 'N/A'))}**
+- **유보율 (사내잉여금)**: **{stab_ins.get('reserve_label', fin.get('reserve_ratio', 'N/A'))}**
+- **주당배당금(DPS) 추이**: **{fin.get('dps_history', 'N/A')}**
 
 ---
 
@@ -779,18 +815,16 @@ def _generate_menu_specific_report(menu_type: str, sector: str, style: str, top_
 | :--- | :---: | :--- | :--- |
 {news_table_str}
 
-> 📌 **핵심 모멘텀 종합 분석 (공인 기사 근거)**:
-> - **신약/수주/성장 동력**: 최신 공인 보도에서 확인된 파이프라인 진행 및 해외 공급망 수주 모멘텀 실시간 점검.
-> - **실적 및 펀더멘털 시사점**: 전자공시 및 공인 언론사 보도 기반 흑자 기조 유지 및 영업이익 개선 배경 확인.
-> - **시장 주목 요인**: 기관/외국인 수급 유입 및 업종 내 독점적 기술 경쟁력 부각.
+> 📌 **핵심 모멘텀 요약 (공인 기사 근거)**:
+{news_bullets}
 
 ---
 
 ## 7. 🔬 SWOT 심층 분석 (1차 공시 및 언론사 팩트 근거)
-- **S (강점)**: {symbol}의 독점적 기술력 및 안정적인 수익 구조 (출처: DART 사업보고서)
-- **W (약점)**: 전방 산업 원가 변동성 및 판관비 관리 필요 (출처: DART 전자공시)
-- **O (기회)**: 글로벌 시장 진출 가속화 및 신규 파이프라인 수혜 (출처: 공인 뉴스/산업 리포트)
-- **T (위협)**: 글로벌 매크로 환경 및 경쟁사 신규 진입 리스크 (출처: 시장 환경 분석)
+- **S (강점)**: {sym_name}의 주력 사업 기반 안정적 매출 창출 및 수익성 유지 ({business_summary[:80]}...)
+- **W (약점)**: 전방 산업 설비투자 사이클 및 수급 변동성에 따른 주가 등락 요인 점검 필요
+- **O (기회)**: 최신 공시 및 보도에서 확인된 신규 수주·전방 인프라 확대 모멘텀
+- **T (위협)**: 매크로 금리·환율 환경 및 원자재·인건비 변동 리스크
 
 ---
 

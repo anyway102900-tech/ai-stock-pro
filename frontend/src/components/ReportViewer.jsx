@@ -22,21 +22,16 @@ export default function ReportViewer({
 }) {
   const [copied, setCopied] = useState(false);
 
-  // 프론트엔드 자체 마크다운 테이블 및 줄바꿈 보정
+  // 프론트엔드 마크다운 테이블 보정 (빈 유령 행 및 <br> 태그 노출 방지)
   const formatReportMarkdown = (text) => {
     if (!text) return '';
     let formatted = text;
-    // 파이프로 연속된 셀 사이 줄바꿈 복원
-    for (let i = 0; i < 15; i++) {
-      const prev = formatted;
-      formatted = formatted.replace(/\|\s*\|/g, '|\n|');
-      if (formatted === prev) break;
-    }
-    // 구분선 및 행 앞 줄바꿈 보정
-    formatted = formatted.replace(/(\|\s*)(:---[-:]*\|)/g, '$1\n$2');
-    formatted = formatted.replace(/(:---[-:]*\|)\s*(\|)/g, '$1\n$2');
-    formatted = formatted.replace(/(\|)\s*(\d{4}년|\*\*1단계|\*\*2단계|\*\*3단계|\*\*결과|\*\*현재가|\*\*52주|\*\*시가총액|\*\*PER|\*\*배당|\*\*외국인)/g, '$1\n| $2');
-    formatted = formatted.replace(/([^\n])(\n?>\s*[📌🔬🛡️])/g, '$1\n\n$2');
+    // HTML <br> 태그가 그대로 글자로 노출되지 않도록 구분자로 치환
+    formatted = formatted.replace(/<br\s*\/?>\s*·\s*/gi, ' / · ');
+    formatted = formatted.replace(/<br\s*\/?>/gi, ' / ');
+    // 같은 줄에 두 테이블 행이 붙은 경우만 분리 (\n 제외, 수평 공백만 매칭)
+    formatted = formatted.replace(/\|[ \t]+\|(?=[ \t]*[^ \t\n|])/g, '|\n|');
+    formatted = formatted.replace(/([^\n])\n(###?\s+)/g, '$1\n\n$2');
     return formatted;
   };
 
