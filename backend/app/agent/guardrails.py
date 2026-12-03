@@ -13,12 +13,13 @@ SYSTEM_GUARDRAIL_PROMPT = """당신은 20년 경력의 글로벌 최고 권위 �
    - 제공된 [기업 개요]와 [공인 뉴스] 및 검증된 공시 지식을 결합하여 **1) 주력 캐시카우 사업부문(주요 고객사/설비/제품), 2) 차세대 신성장 동력(신규 수주·핵심 기술 레퍼런스), 3) 종속회사/자회사 시너지 및 주주환원(배당 추이 등)**을 구체적이고 전문적으로 서술하십시오.
    - 업종과 무관한 용어(예: 비바이오 기업에 '신약 파이프라인', '임상' 등)를 절대로 사용하지 마십시오.
 
-2. [수치와 진단/시사점의 100% 일치 (Threshold Guard 준수 - 모순 절대 금지)]:
-   - 듀퐁 분석(DuPont Analysis) 및 재무 건전성 영역의 '진단 및 시사점'은 **제공된 실제 수치 및 사전 판정된 팩트 룰에 100% 일치**해야 합니다:
-     * **ROE 음수(-)** 또는 당기순손실: 절대로 '우수'로 표기하지 말고 **'당기순손실 지속으로 인한 자본 효율성 악화 및 적자 주의'**로 진단하십시오.
-     * **총자산회전율 0.3회 미만**: **'자산 회전율 저하, 신규 설비 가동률 점검 필요'**로 진단하십시오.
-     * **부채비율 200% 이상**: **'부채비율 200% 상회, 재무 레버리지 부담 주의'**로 진단하십시오. (100% 이하인 경우에만 '100% 이하로 우량' 표기)
-   - 재무 건전성 섹션에는 임의 추정치(예: 근거 없는 '유동비율 200% 이상')를 쓰지 말고, 제공된 **실측 부채비율, 당좌비율, 유보율, 주당배당금(DPS) 추이**만 정확히 기재하십시오.
+2. [기업 유형별(지주사·금융사·일반제조사) 맞춤 재무/듀퐁/밸류에이션 절대 원칙]:
+   - 제공된 `기업 재무 유형(Archetype)`이 **`HOLDING` (지주회사 / 사업형 지주사)** 인 경우:
+     * 지주회사는 매출에 자회사 매출이 합산되지 않고 지분법이익·로열티가 반영되므로, 높은 순이익률을 절대로 '독보적 기술력 초고수익 마진'으로 오판하지 말고 **'자회사 지분법이익 및 브랜드 로열티 유입에 따른 지주사 수익 구조'**로 해설하십시오.
+     * 낮은 총자산회전율(0.3회 미만) 역시 '설비 가동률 점검 필요'로 오판하지 말고 **'자회사 지분(투자주식) 자산 비중이 큰 지주회사 재무구조 특성'**으로 진단하십시오.
+     * 적정주가 산출 시 무리한 제조업 멀티플(PER 10배·PBR 0.95배)을 일괄 적용하지 말고, 반드시 **지주사 순자산 할인율(30~40% 할인), 자본비용 대비 이론 PBR(0.45~0.60배), 보수적 지주 PER(6.5~7.5배), 배당할인모형(DDM)** 을 결합해 현실적으로 산출하십시오.
+   - 듀퐁 분석 및 재무 건전성 진단은 제공된 실제 수치 및 사전 판정 팩트 룰에 100% 일치해야 합니다(ROE 음수 시 적자 주의, 실측 부채비율·당좌비율·유보율·주당배당금만 사용).
+   - **뉴스 극성(🟢호재 / 🔴악재 / 🟠거버넌스리스크) 엄격 분리**: 실적 감소·어닝쇼크(`🔴`)나 계열사 수의계약·사익편취 논란(`🟠`) 같은 악재 기사를 절대로 '신사업 수주 레퍼런스'나 'SWOT 기회(O)'에 넣지 마십시오. 악재·논란 기사는 반드시 **실적 둔화 분석 및 SWOT 약점(W)/위협(T)** 에만 배치하십시오.
 
 3. [최종 종합 투자 결론 및 가격 가이드라인 도출 원칙]:
    - 리포트 결론부에는 다음 4가지 등급 중 하나를 명확히 판정하십시오:
@@ -48,7 +49,7 @@ def safe_fmt(val, default="N/A"):
 
 def build_factcheck_context(market_data: Dict[str, Any], fin_data: Dict[str, Any], news_list: List[Dict[str, Any]]) -> str:
     news_text = "\n".join([
-        f"- [{n.get('press', '공인 언론')}] {n.get('title')} ({n.get('published_at', '')}) | 핵심요약: {n.get('summary', '') or n.get('snippet', '')}"
+        f"- [{n.get('category_tag', '🔵동향')} | {n.get('press', '공인 언론')}] {n.get('title')} ({n.get('published_at', '')}) | 요약: {n.get('summary', '') or n.get('snippet', '')}"
         for n in news_list
     ])
 
@@ -92,25 +93,41 @@ def build_factcheck_context(market_data: Dict[str, Any], fin_data: Dict[str, Any
     bullets = market_data.get("company_bullets") or []
     bullets_text = "\n".join([f"  · {b}" for b in bullets]) if bullets else f"  · {summary_text}"
 
+    archetype = market_data.get("company_archetype", "OPERATING")
+    archetype_desc = {
+        "HOLDING": "HOLDING (지주회사 / 사업형 지주사 — 지분법이익·투자주식 구조 반영 및 30~40% 지주사 할인 밸류에이션 필수)",
+        "FINANCIAL": "FINANCIAL (금융회사 — 자본적정성·PBR·ROE·주주환원율 중심 평가 필수)",
+        "OPERATING": "OPERATING (일반 영업·제조·기술 기업)"
+    }.get(archetype, archetype)
+    ttm_dps = market_data.get("dividend_dps", "N/A")
+    div_basis = f"{market_data.get('dividend_yield', 'N/A')} (기준 DPS {safe_fmt(ttm_dps)}원 ÷ 현재가 {p_str}원 정밀 산출)" if ttm_dps != "N/A" else str(market_data.get("dividend_yield", "N/A"))
+    lq_yoy = fin_data.get("latest_q_yoy", {})
+    lq_line = (
+        f"\n- 최신 분기({lq_yoy.get('quarter')}) 전년 동기 대비(YoY): 매출액 {lq_yoy.get('rev_yoy')} | 영업이익 {lq_yoy.get('op_yoy')}"
+        if lq_yoy.get("quarter") and lq_yoy.get("op_yoy") != "N/A" else ""
+    )
+
     return f"""
-[0. 🏢 기업 개요 및 사업 구조 (Wisereport & DART 공인 기업현황)]
+[0. 🏢 기업 개요 및 재무 유형 분류 (Wisereport & DART 공인 기업현황)]
 - 종목명 / 종목코드: {market_data.get('symbol')} ({market_data.get('ticker')})
 - 상장시장 및 세부 업종: {market_data.get('sector_name', '코스피/코스닥 상장')}
+- 기업 재무 유형(Archetype): {archetype_desc}
 - 공식 기업 개요 세부 항목:
 {bullets_text}
 
-[1. 공인 실시간 시세 및 밸류에이션 지표 - 한국거래소(KRX) & FnGuide (숫자 절대 변경 금지)]
-- 기준일자: {market_data.get('price_date')}
+[1. 공인 실시간 시세 및 밸류에이션 지표 - 한국거래소(KRX) & 다음/네이버 교차 검증 (숫자 절대 변경 금지)]
+- 시세 기준시각: {market_data.get('market_session_label', market_data.get('price_date'))}
 - 현재가: {p_str}원 (전일대비 등락률: {market_data.get('change_percent', 0)}%)
-- 52주 최고 / 최저: {safe_fmt(market_data.get('high_52w'))}원 / {safe_fmt(market_data.get('low_52w'))}원
+- 52주 최고 / 최저 (KRX 365일 검증): {safe_fmt(market_data.get('high_52w'))}원 / {safe_fmt(market_data.get('low_52w'))}원
 - 시가총액: {market_data.get('market_cap_formatted', 'N/A')} | 외국인 지분율(소진율): {market_data.get('foreign_rate', 'N/A')}
-- PER: {market_data.get('pe_ratio', 'N/A')}배 | PBR: {market_data.get('pb_ratio', 'N/A')}배 | 배당수익률: {market_data.get('dividend_yield', 'N/A')}
+- PER: {market_data.get('pe_ratio', 'N/A')}배 | PBR: {market_data.get('pb_ratio', 'N/A')}배
+- 배당수익률 (현재가 직접 산출): {div_basis}
 - EPS: {safe_fmt(market_data.get('eps'))}원 | BPS: {safe_fmt(market_data.get('bps'))}원
-- 주당배당금(DPS) 추이: {fin_data.get('dps_history', 'N/A')}
+- 연간 결산 주당배당금(DPS) 추이: {fin_data.get('dps_history', 'N/A')}
 
 [2. DART 전자공시 & FnGuide 연간/누적 및 최근 4개 분기 공인 재무제표 (표에 그대로 반영)]
 - 연간 결산 및 당해연도 누적 공시 실적:
-{annual_text}{yoy_line}{ytd_line}{fin_narr_line}
+{annual_text}{yoy_line}{ytd_line}{lq_line}{fin_narr_line}
 
 - 최근 확정 4개 분기 실적 추이 ({q_range}):
 {quarter_text}

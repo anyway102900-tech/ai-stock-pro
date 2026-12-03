@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 import FinanceDataReader as fdr
 import yfinance as yf
 from typing import Dict, Any, List, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from ..services.cache_service import cache_service
 from ..config import CACHE_TTL_MARKET
 
@@ -235,8 +235,68 @@ def _fetch_wisereport_overview(code: str) -> Dict[str, Any]:
     return info
 
 
+def _classify_company_archetype(stock_name: str, sector_name: str, summary: str) -> str:
+    """
+    기업 재무·사업 구조에 따른 4대 유형 자동 분류:
+      - FINANCIAL : 은행, 증권, 보험, 카드, 금융지주, 리츠, 캐피탈
+      - HOLDING   : 일반 지주회사 및 사업형 지주회사 (예: 한국앤컴퍼니, LG, SK, 두산, POSCO홀딩스 등)
+      - OPERATING : 일반 제조, IT, 플랜트, 소비재, 바이오 등 영업 중심 기업
+    """
+    sec = (sector_name or "").strip()
+    summ = (summary or "").strip()
+    name = (stock_name or "").strip()
+
+    fin_keywords = ["은행", "증권", "보험", "금융지주", "카드", "캐피탈", "저축은행", "리츠", "종금", "창업투자"]
+    if any(k in sec for k in fin_keywords) or any(k in name for k in ["금융지주", "생명", "화재", "증권", "은행"]):
+        return "FINANCIAL"
+
+    # 지주회사 / 사업형 지주회사 판별
+    is_holding_sector = ("기타금융" in sec) or ("지주" in sec)
+    is_holding_name = any(name.endswith(sfx) for sfx in ["홀딩스", "지주", "앤컴퍼니"]) or name in ("LG", "SK", "CJ", "LS", "GS", "두산", "한화", "효성", "코오롱", "롯데지주", "HD현대")
+    is_holding_desc = any(k in summ for k in ["지주회사", "지주사", "인적분할로 지주", "지분법 평가 이익", "지분법이익", "상표권 사용료"])
+
+    if is_holding_sector or is_holding_name or is_holding_desc:
+        return "HOLDING"
+
+    return "OPERATING"
+
+
+def _fetch_accurate_52w_range(code: str) -> tuple:
+    """네이버 모바일 API의 52주 경과 구(舊) 고점 잔류 버그 보정을 위한 다음 금융 & KRX 365일 일봉 교차 검증"""
+    # 1순위: 다음 금융 공식 시세 API (KRX 52주 고저 정확 반영, 0.2초 응답)
+    try:
+        d_url = f"https://finance.daum.net/api/quotes/A{code}?summary=false&changeStatistics=true"
+        d_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Referer": f"https://finance.daum.net/quotes/A{code}"
+        }
+        r = requests.get(d_url, headers=d_headers, timeout=1.5)
+        if r.status_code == 200:
+            dj = r.json()
+            h52 = dj.get("high52wPrice")
+            l52 = dj.get("low52wPrice")
+            if h52 and l52 and float(h52) > 0 and float(l52) > 0:
+                return f"{int(round(float(h52))):,}", f"{int(round(float(l52))):,}"
+    except Exception:
+        pass
+
+    # 2순위: FinanceDataReader 최근 365일 KRX 공식 일봉 직접 집계
+    try:
+        start_dt = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
+        df = fdr.DataReader(code, start_dt)
+        if df is not None and not df.empty and "High" in df.columns and "Low" in df.columns:
+            h_val = int(df["High"].max())
+            l_val = int(df["Low"].min())
+            if h_val > 0 and l_val > 0:
+                return f"{h_val:,}", f"{l_val:,}"
+    except Exception:
+        pass
+
+    return "N/A", "N/A"
+
+
 # ─────────────────────────────────────────────────────────────
-# 핵심: 국내 주식 수집 (네이버 + Wisereport + Yahoo KRX 하이브리드 엔진)
+# 핵심: 국내 주식 수집 (네이버 + 다음/KRX 52주 검증 + Wisereport 하이브리드 엔진)
 # ─────────────────────────────────────────────────────────────
 def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     stock_name   = fallback_name or REVERSE_KNOWN_TICKERS.get(code, code)
@@ -252,10 +312,14 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
     eps          = "N/A"
     bps          = "N/A"
     dividend_yield = "N/A"
+    dividend_dps = "N/A"
     foreign_rate = "N/A"
     company_summary = ""
     company_bullets: List[str] = []
     sector_name  = "KRX 상장 주식"
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    price_date_str = kst_now.strftime("%Y-%m-%d")
+    market_session_label = "KRX 정규장 기준"
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -324,22 +388,26 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
             pbr_v = _clean_num(info_map.get("pbr") or info_map.get("PBR"), float)
             eps_v = _clean_num(info_map.get("eps") or info_map.get("EPS"), int)
             bps_v = _clean_num(info_map.get("bps") or info_map.get("BPS"), int)
+            dps_v = _clean_num(info_map.get("dividend") or info_map.get("주당배당금"), int)
             dvr_v = info_map.get("dividendYieldRatio") or info_map.get("배당수익률")
 
             if per_v != "N/A": per = per_v
             if pbr_v != "N/A": pbr = pbr_v
             if eps_v != "N/A": eps = eps_v
             if bps_v != "N/A": bps = bps_v
-            if dvr_v and dvr_v != "-": dividend_yield = dvr_v if "%" in dvr_v else f"{dvr_v}%"
+            if dps_v != "N/A" and dps_v > 0:
+                dividend_dps = dps_v
+            if dvr_v and dvr_v != "-":
+                dividend_yield = dvr_v if "%" in dvr_v else f"{dvr_v}%"
 
-        # basic API 등락률 및 현재가/종목명/거래소 폴백 보강
-        basic_resp = requests.get(f"https://m.stock.naver.com/api/stock/{code}/basic", headers=headers, timeout=1.0)
+        # basic API 등락률 및 현재가/장마감 시각/거래소 정확 반영
+        basic_resp = requests.get(f"https://m.stock.naver.com/api/stock/{code}/basic", headers=headers, timeout=1.2)
         if basic_resp.status_code == 200:
             b_data = basic_resp.json()
             if b_data.get("fluctuationsRatio"):
                 try: chg_pct = round(float(b_data["fluctuationsRatio"]), 2)
                 except: pass
-            if cur_price == "N/A" and b_data.get("closePrice"):
+            if b_data.get("closePrice"):
                 p_clean = str(b_data["closePrice"]).replace(",", "").strip()
                 if p_clean.lstrip("-").isdigit():
                     cur_price = int(p_clean)
@@ -349,6 +417,16 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
                 REVERSE_KNOWN_TICKERS[code] = stock_name
             if b_data.get("stockExchangeName"):
                 exchange = b_data["stockExchangeName"]
+            m_status = str(b_data.get("marketStatus", "")).upper()
+            traded_at = str(b_data.get("localTradedAt", ""))
+            if len(traded_at) >= 10:
+                price_date_str = traded_at[:10]
+            if m_status == "CLOSE":
+                market_session_label = f"{price_date_str} (KRX 정규장 종가 기준)"
+            elif len(traded_at) >= 16:
+                market_session_label = f"{price_date_str} {traded_at[11:16]} (장중 실시간)"
+            else:
+                market_session_label = f"{price_date_str} (실시간 시세)"
 
         sector_name = f"{exchange} 상장 주식"
         print(f"[KRX Naver OK] {code}({stock_name}): {cur_price}원 ({chg_pct:+.2f}%) 시총:{market_cap}")
@@ -414,16 +492,33 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
             except Exception as yf_err:
                 pass
 
-    # ── 최종 종목명 보완 ──
+    # ── 1.8차: 52주 최고/최저 정밀 교차 검증 (네이버 구 고점 잔류 버그 원천 보정) ──
+    acc_h52, acc_l52 = _fetch_accurate_52w_range(code)
+    if acc_h52 != "N/A" and acc_l52 != "N/A":
+        high_52w, low_52w = acc_h52, acc_l52
+
+    # ── 배당수익률 산식 100% 일관성 보정 (기준 DPS ÷ 현재가 직접 산출) ──
+    if isinstance(cur_price, (int, float)) and cur_price > 0 and isinstance(dividend_dps, int) and dividend_dps > 0:
+        calc_div_yield = round((dividend_dps / float(cur_price)) * 100.0, 2)
+        dividend_yield = f"{calc_div_yield:.2f}%"
+        # PER / PBR도 현재가 기준으로 정밀 재검증 (전일종가 기준 괴리 제거)
+        if isinstance(eps, int) and eps > 0:
+            per = round(float(cur_price) / float(eps), 2)
+        if isinstance(bps, int) and bps > 0:
+            pbr = round(float(cur_price) / float(bps), 2)
+
+    # ── 최종 종목명 및 기업 유형(지주사/금융사/일반기업) 확정 ──
     if not stock_name or stock_name == code or stock_name == "nan":
         stock_name = REVERSE_KNOWN_TICKERS.get(code, code)
+
+    archetype = _classify_company_archetype(stock_name, sector_name, company_summary)
 
     return {
         "symbol":               stock_name,
         "ticker":               code,
         "exchange":             exchange,
         "currency":             "KRW",
-        "data_source":          "한국거래소(KRX) 공식 개방 API & 네이버 증권 & 글로벌 공인 피드",
+        "data_source":          "한국거래소(KRX) 공식 일봉 & FnGuide/다음·네이버 교차 검증",
         "current_price":        cur_price,
         "change_percent":       chg_pct,
         "volume":               volume,
@@ -435,13 +530,16 @@ def _fetch_krx_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
         "eps":                  eps,
         "bps":                  bps,
         "dividend_yield":       dividend_yield,
+        "dividend_dps":         dividend_dps,
         "foreign_rate":         foreign_rate,
         "beta":                 "N/A",
         "company_summary":      company_summary,
         "company_bullets":      company_bullets,
+        "company_archetype":    archetype,
         "sector_name":          sector_name,
-        "price_date":           datetime.now().strftime("%Y-%m-%d"),
-        "timestamp":            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "price_date":           price_date_str,
+        "market_session_label": market_session_label,
+        "timestamp":            kst_now.strftime("%Y-%m-%d %H:%M:%S"),
         "_from_cache":          False,
     }
 
@@ -491,8 +589,12 @@ def _fetch_us_stock(code: str, fallback_name: str = "") -> Dict[str, Any]:
 
 
 def fetch_market_data(symbol_or_name: str, force_refresh: bool = False) -> Dict[str, Any]:
-    code      = resolve_ticker(symbol_or_name)
-    cache_key = code
+    code = resolve_ticker(symbol_or_name)
+    # KST 15:35 기준 장중(INTRADAY)과 정규장 마감(CLOSE) 캐시 키를 분리하여 장 마감 후 장중가가 남는 현상 원천 차단
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    is_after_close = (kst_now.weekday() >= 5) or (kst_now.hour > 15) or (kst_now.hour == 15 and kst_now.minute >= 35)
+    session_key = f"{kst_now.strftime('%Y%m%d')}_{'CLOSE' if is_after_close else 'OPEN'}"
+    cache_key = f"mkt_v3_{code}_{session_key}"
 
     if not force_refresh:
         cached = cache_service.get("market", cache_key)

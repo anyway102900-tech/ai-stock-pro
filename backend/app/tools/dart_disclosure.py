@@ -26,9 +26,9 @@ def _parse_num(v: str) -> Optional[float]:
         return None
 
 
-def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> Dict[str, Any]:
+def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False, archetype: str = "OPERATING") -> Dict[str, Any]:
     code = resolve_ticker(symbol_or_name)
-    cache_key = f"fin_table_v2_{code}"
+    cache_key = f"fin_table_v3_{code}_{archetype}"
 
     if not force_refresh:
         cached = cache_service.get("financial", cache_key)
@@ -246,12 +246,35 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
         if len(recent_4q) >= 2 else "최근 분기 실적"
     )
 
-    # ── 3. 당해연도(예: 2026년) 컨센서스 미제공 시 확정 분기 '누적 실적'으로 자동 합산 치환 ──
-    if annual_table:
-        last_annual = annual_table[-1]
-        target_year = last_annual.get("year_num", "")
-        if last_annual.get("is_consensus") and last_annual.get("revenue") == "N/A":
-            same_year_qs = [q for q in confirmed_quarters if q.get("year_num") == target_year]
+    # ── 2.5. 최신 분기 전년 동기 대비(YoY) 성장/쇼크 정밀 계산 (예: 2026.09 vs 2025.09) ──
+    latest_q_yoy = {"quarter": "", "rev_yoy": "N/A", "op_yoy": "N/A", "op_yoy_num": 0.0, "is_earnings_shock": False}
+    if confirmed_quarters:
+        curr_q = confirmed_quarters[-1]
+        latest_q_yoy["quarter"] = curr_q["quarter"]
+        curr_y = curr_q.get("year_num", "")
+        curr_m = curr_q.get("month_num", "")
+        if curr_y.isdigit() and curr_m:
+            prev_y = str(int(curr_y) - 1)
+            same_q_prev = next((q for q in confirmed_quarters if q.get("year_num") == prev_y and q.get("month_num") == curr_m), None)
+            if same_q_prev:
+                pr_v, cr_v = _parse_num(same_q_prev["revenue"]), _parse_num(curr_q["revenue"])
+                po_v, co_v = _parse_num(same_q_prev["op_income"]), _parse_num(curr_q["op_income"])
+                if pr_v and pr_v > 0 and cr_v is not None:
+                    latest_q_yoy["rev_yoy"] = f"{((cr_v - pr_v) / pr_v * 100.0):+.1f}%"
+                if po_v and po_v > 0 and co_v is not None:
+                    op_chg = ((co_v - po_v) / po_v) * 100.0
+                    latest_q_yoy["op_yoy"] = f"{op_chg:+.1f}%"
+                    latest_q_yoy["op_yoy_num"] = round(op_chg, 1)
+                    if op_chg <= -20.0 or co_v < 0:
+                        latest_q_yoy["is_earnings_shock"] = True
+
+    # ── 3. 당해연도 확정 분기 '누적 실적' 상시 산출 (2026년(E) 컨센서스 유무와 무관하게 계산) ──
+    if confirmed_quarters:
+        latest_conf_year = confirmed_quarters[-1].get("year_num", "")
+        # 최근 온기 결산연도보다 이후 연도인 경우 당해연도 누적 집계
+        full_yr_nums = [r.get("year_num") for r in annual_table if not r.get("is_consensus") and r.get("revenue") != "N/A"]
+        if latest_conf_year and (not full_yr_nums or latest_conf_year > full_yr_nums[-1]):
+            same_year_qs = [q for q in confirmed_quarters if q.get("year_num") == latest_conf_year]
             if same_year_qs:
                 rev_sum = sum(_parse_num(q["revenue"]) or 0.0 for q in same_year_qs)
                 op_sum = sum(_parse_num(q["op_income"]) or 0.0 for q in same_year_qs)
@@ -263,10 +286,13 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
                 cum_label = f"{q_tag} 누적" if len(same_year_qs) > 1 else f"{q_tag} (최신공시)"
                 cum_opm = f"{(op_sum / rev_sum * 100.0):.2f}%" if rev_sum > 0 else latest_q["op_margin"]
                 cum_npm = f"{(net_sum / rev_sum * 100.0):.2f}%" if rev_sum > 0 else latest_q["net_margin"]
-
-                annual_table[-1] = {
+                ytd_summary = (
+                    f"{cum_label} 매출액 {int(round(rev_sum)):,}억원, 영업이익 {int(round(op_sum)):,}억원(OPM {cum_opm}), "
+                    f"당기순이익 {int(round(net_sum)):,}억원"
+                )
+                ytd_row = {
                     "year": cum_label,
-                    "year_num": target_year,
+                    "year_num": latest_conf_year,
                     "is_consensus": False,
                     "is_ytd": True,
                     "revenue": f"{int(round(rev_sum)):,}억",
@@ -282,13 +308,17 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
                     "per": latest_q["per"],
                     "dps": "결산 전",
                 }
-                ytd_summary = (
-                    f"{cum_label} 매출액 {int(round(rev_sum)):,}억원, 영업이익 {int(round(op_sum)):,}억원(OPM {cum_opm}), "
-                    f"당기순이익 {int(round(net_sum)):,}억원"
-                )
-            else:
-                # 분기 실적도 없고 컨센서스도 N/A인 빈 행은 제거하여 표 오염 방지
-                annual_table.pop()
+                if annual_table and annual_table[-1].get("is_consensus"):
+                    if annual_table[-1].get("revenue") == "N/A":
+                        annual_table[-1] = ytd_row
+                    else:
+                        # 컨센서스(2026년(E)) 바로 앞에 당해 누적 확정 실적 행을 삽입하여 둘 다 투명하게 제공
+                        annual_table.insert(len(annual_table) - 1, ytd_row)
+                else:
+                    annual_table.append(ytd_row)
+
+    if annual_table and annual_table[-1].get("is_consensus") and annual_table[-1].get("revenue") == "N/A":
+        annual_table.pop()
 
     # ── 4. 전년 대비(YoY) 실적 증감률 & 심층 재무 스토리텔링 생성 ──
     full_year_records = [
@@ -380,7 +410,8 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
         dupont.get("net_margin", "0.0%"),
         dupont.get("asset_turnover", 0.0),
         dupont.get("financial_leverage", 1.0),
-        dupont.get("roe", 0.0)
+        dupont.get("roe", 0.0),
+        archetype=archetype
     )
     stability_insights = get_stability_insights(
         stability.get("debt_ratio", "N/A"),
@@ -399,29 +430,45 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
             f"영업이익률은 {p_yr['op_margin']}에서 {c_yr['op_margin']}({yoy_metrics['opm_diff']})로 변동했습니다."
         )
     if ytd_summary:
-        fin_narrative_parts.append(f"당해연도 역시 {ytd_summary}을 기록하며 견조한 영업 흐름을 이어가고 있습니다.")
+        if latest_q_yoy.get("is_earnings_shock"):
+            fin_narrative_parts.append(
+                f"당해연도 누적으로는 {ytd_summary}을 기록 중이나, 최신 분기({latest_q_yoy['quarter']}) 영업이익이 "
+                f"전년 동기 대비 {latest_q_yoy['op_yoy']} 감소(매출 {latest_q_yoy['rev_yoy']})하며 단기 수익성이 둔화되었습니다."
+            )
+        elif latest_q_yoy.get("op_yoy") != "N/A":
+            fin_narrative_parts.append(
+                f"당해연도 {ytd_summary}을 기록 중이며, 최신 분기({latest_q_yoy['quarter']}) 영업이익은 전년 동기 대비 {latest_q_yoy['op_yoy']} 변동했습니다."
+            )
+        else:
+            fin_narrative_parts.append(f"당해연도 역시 {ytd_summary}을 기록하며 영업 흐름을 이어가고 있습니다.")
     if full_year_records and confirmed_quarters:
         prev_debt = _parse_num(full_year_records[-1].get("debt_ratio", ""))
         curr_debt = _parse_num(confirmed_quarters[-1].get("debt_ratio", ""))
         if prev_debt is not None and curr_debt is not None:
             diff_d = curr_debt - prev_debt
-            direction = f"{abs(diff_d):.1f}%p 낮아지며 재무건전성이 개선" if diff_d < -1.0 else (
-                f"{diff_d:.1f}%p 상승하여 모니터링이 필요" if diff_d > 5.0 else "안정적인 수준을 유지"
+            direction = f"{abs(diff_d):.1f}%p 낮아지며 재무건전성이 개선되었고" if diff_d < -1.0 else (
+                f"{diff_d:.1f}%p 상승하여 모니터링이 필요하며" if diff_d > 5.0 else "안정적인 수준을 유지하고 있습니다."
             )
-            fin_narrative_parts.append(
-                f"재무건전성 측면에서는 {full_year_records[-1]['year']} 말 부채비율 {prev_debt:.1f}%에서 "
-                f"최신 분기 말 {curr_debt:.1f}%로 {direction}되었습니다."
-            )
+            if direction.endswith("습니다."):
+                fin_narrative_parts.append(
+                    f"재무건전성 측면에서는 {full_year_records[-1]['year']} 말 부채비율 {prev_debt:.1f}%에서 최신 분기 말 {curr_debt:.1f}%로 {direction}"
+                )
+            else:
+                fin_narrative_parts.append(
+                    f"재무건전성 측면에서는 {full_year_records[-1]['year']} 말 부채비율 {prev_debt:.1f}%에서 최신 분기 말 {curr_debt:.1f}%로 {direction[:-1]}습니다."
+                )
     fin_narrative = " ".join(fin_narrative_parts)
 
     result = {
         "symbol": symbol_or_name,
         "ticker": code,
+        "archetype": archetype,
         "annual_table": annual_table,
         "quarterly_table": recent_4q,
         "quarter_range_label": quarter_range_label,
         "ytd_summary": ytd_summary,
         "yoy_metrics": yoy_metrics,
+        "latest_q_yoy": latest_q_yoy,
         "fin_narrative": fin_narrative,
         "dps_history": " → ".join(dps_history[-3:]) if dps_history else "N/A",
         "revenue_cagr_3y": cagr["revenue"],
@@ -448,8 +495,67 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False) -> D
     return result
 
 
-def get_dupont_insights(net_margin_str: str, asset_turnover_val: float, leverage_val: float, roe_val: float) -> Dict[str, str]:
+def get_dupont_insights(
+    net_margin_str: str,
+    asset_turnover_val: float,
+    leverage_val: float,
+    roe_val: float,
+    archetype: str = "OPERATING"
+) -> Dict[str, str]:
     nm = _parse_num(net_margin_str) or 0.0
+    at = float(asset_turnover_val or 0.0)
+    lev = float(leverage_val or 1.0)
+    roe = float(roe_val or 0.0)
+
+    # 지주회사 / 사업형 지주회사 전용 듀퐁 해석 (지분법이익·투자자산 착시 왜곡 원천 방지)
+    if archetype == "HOLDING":
+        if nm < 0.0:
+            margin_insight = "자회사 지분법손실 또는 자체 사업 부진에 따른 당기순손실 반영"
+        elif nm >= 15.0:
+            margin_insight = "자회사 지분법이익 및 브랜드 로열티·자문수익 유입에 따른 지주사 특유의 고마진 구조"
+        else:
+            margin_insight = "자체 사업부문 영업마진 및 자회사 지분법이익의 복합 수익 구조"
+
+        if at < 0.45:
+            turnover_insight = "자회사 지분(투자주식) 자산 비중이 큰 지주회사 재무구조 특성 반영 (설비 가동률 이슈 아님)"
+        else:
+            turnover_insight = "사업형 지주사로서 자체 매출원 확보를 통한 양호한 자산 회전 유지"
+
+        if lev <= 1.35:
+            leverage_insight = "무차입·초저부채 수준의 보수적 지주사 재무구조 및 높은 순자산 안정성"
+        elif lev <= 2.0:
+            leverage_insight = "적정 수준의 차입 관리 및 안정적 지주 자본 구조 유지"
+        else:
+            leverage_insight = "자회사 지원 또는 차입금 증가에 따른 지주 레버리지 모니터링 필요"
+
+        if roe < 0.0:
+            roe_insight = "자회사 실적 부진 및 순손실로 인한 자본 수익성 훼손"
+        elif roe < 9.5:
+            roe_insight = "안정적 흑자 기조이나 주주 요구수익률(Ke) 하회로 지주사 PBR 할인 요인 작용"
+        else:
+            roe_insight = "자회사 이익 창출력 호조에 힘입은 지주사 상위권 자본 수익성 달성"
+
+        return {
+            "margin": margin_insight,
+            "turnover": turnover_insight,
+            "leverage": leverage_insight,
+            "roe": roe_insight
+        }
+
+    # 금융회사(은행/보험/증권/금융지주) 전용 듀퐁 해석
+    if archetype == "FINANCIAL":
+        margin_insight = "이자·수수료·운용손익 기반의 금융업 고유 순이익 마진 구조" if nm >= 0 else "대손충당금 증가 또는 운용 손실에 따른 수익성 저하"
+        turnover_insight = "예대·운용자산 중심 금융업 회계 특성상 총자산회전율은 낮게 산출됨"
+        leverage_insight = "예수금·책임준비금 등 금융 부채 특성을 반영한 고유 레버리지 구조"
+        roe_insight = "자본적정성 및 주주환원(밸류업) 여력을 뒷받침하는 우수 ROE" if roe >= 8.5 else "자본비용 대비 ROE 개선 및 자사주·배당 확대 모니터링 필요"
+        return {
+            "margin": margin_insight,
+            "turnover": turnover_insight,
+            "leverage": leverage_insight,
+            "roe": roe_insight
+        }
+
+    # 일반 제조·IT·플랜트·서비스 기업 해석
     if nm < -20.0:
         margin_insight = "대규모 당기순손실 지속으로 자본 훼손 및 마진 심각 악화"
     elif nm < 0.0:
@@ -461,13 +567,12 @@ def get_dupont_insights(net_margin_str: str, asset_turnover_val: float, leverage
     elif nm < 20.0:
         margin_insight = "고부가가치 사업 구조 및 우수한 이익 창출 능력 확보"
     else:
-        margin_insight = "독보적 기술력/경쟁력 기반의 초고수익 마진 창출"
+        margin_insight = "고마진 제품·서비스 믹스 기반의 최상위권 순이익률 기록"
 
-    at = float(asset_turnover_val or 0.0)
     if at <= 0.05:
-        turnover_insight = "자산 회전 정체 또는 적자 구간으로 자산 가동률 점검 필요"
-    elif at < 0.3:
-        turnover_insight = "자산 회전율 저하, 신규 설비 가동률 점검 필요"
+        turnover_insight = "자산 회전 정체 구간으로 매출 전환 속도 및 자산 효율 점검 필요"
+    elif at < 0.35:
+        turnover_insight = "총자산 대비 매출 회전 속도가 낮아 자산 활용 효율성 제고 필요"
     elif at <= 0.7:
         turnover_insight = "산업 평균 수준의 안정적인 자산 회전 속도 유지"
     elif at <= 1.2:
@@ -475,7 +580,6 @@ def get_dupont_insights(net_margin_str: str, asset_turnover_val: float, leverage
     else:
         turnover_insight = "매우 빠른 운전자본 회전 및 최상위 자산 효율성 달성"
 
-    lev = float(leverage_val or 1.0)
     if lev > 3.0:
         leverage_insight = "과도한 부채 의존도로 재무 레버리지 위험 및 이자 부담 주의"
     elif lev > 2.0:
@@ -485,7 +589,6 @@ def get_dupont_insights(net_margin_str: str, asset_turnover_val: float, leverage
     else:
         leverage_insight = "저부채 중심의 매우 보수적이고 안전한 자본 구조"
 
-    roe = float(roe_val or 0.0)
     if roe < -20.0:
         roe_insight = "극심한 당기순손실로 인한 자본 잠식 위험 및 적자 심화"
     elif roe < 0.0:
