@@ -1,44 +1,155 @@
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { 
-  FileCheck, 
-  ExternalLink, 
-  ShieldCheck, 
-  BookmarkPlus, 
-  BookmarkCheck, 
-  Printer, 
-  Download, 
-  Copy, 
-  Check 
+import {
+  FileCheck,
+  ExternalLink,
+  ShieldCheck,
+  BookmarkPlus,
+  BookmarkCheck,
+  Printer,
+  Download,
+  Copy,
+  Check
 } from 'lucide-react';
 
-export default function ReportViewer({ 
-  report, 
-  sources = [], 
+function FinancialTrendSvgChart({ data = [] }) {
+  if (!data || data.length < 2) return null;
+  const maxVal = Math.max(...data.map((d) => Math.max(d.revenue || 0, d.op_income || 0)), 10);
+  const maxOpm = Math.max(...data.map((d) => Math.abs(d.op_margin || 0)), 10);
+  const w = 640;
+  const h = 210;
+  const padL = 52;
+  const padR = 46;
+  const padT = 26;
+  const padB = 38;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const stepX = plotW / data.length;
+
+  const opmPoints = data.map((d, idx) => {
+    const cx = padL + stepX * idx + stepX / 2;
+    const ratio = Math.max(0, Math.min((d.op_margin || 0) / (maxOpm * 1.25), 1));
+    const cy = padT + plotH - ratio * plotH;
+    return `${cx},${cy}`;
+  }).join(' ');
+
+  return (
+    <div className="report-svg-card">
+      <div className="report-svg-title">그림 1. 연결 매출액·영업이익(억 원) 및 영업이익률(%) 추이</div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="report-svg-canvas">
+        <line x1={padL} y1={padT + plotH} x2={w - padR} y2={padT + plotH} stroke="#64748b" strokeWidth="1" />
+        {data.map((d, idx) => {
+          const cx = padL + stepX * idx + stepX / 2;
+          const barW = Math.min(28, stepX * 0.28);
+          const revH = Math.max(2, ((d.revenue || 0) / (maxVal * 1.15)) * plotH);
+          const opH = Math.max(2, (Math.max(d.op_income || 0, 0) / (maxVal * 1.15)) * plotH);
+          const ratio = Math.max(0, Math.min((d.op_margin || 0) / (maxOpm * 1.25), 1));
+          const opmY = padT + plotH - ratio * plotH;
+          return (
+            <g key={d.period + idx}>
+              <rect x={cx - barW - 2} y={padT + plotH - revH} width={barW} height={revH} rx="3" fill="#1e3a8a" />
+              <rect x={cx + 2} y={padT + plotH - opH} width={barW} height={opH} rx="3" fill="#3b82f6" />
+              <text x={cx - barW / 2 - 2} y={padT + plotH - revH - 5} textAnchor="middle" fontSize="9.5" fill="#94a3b8">
+                {Math.round(d.revenue).toLocaleString()}
+              </text>
+              <text x={cx + barW / 2 + 2} y={padT + plotH - opH - 5} textAnchor="middle" fontSize="9.5" fill="#60a5fa">
+                {Math.round(d.op_income).toLocaleString()}
+              </text>
+              <circle cx={cx} cy={opmY} r="3.5" fill="#f97316" />
+              <text x={cx} y={Math.max(12, opmY - 7)} textAnchor="middle" fontSize="9.5" fontWeight="700" fill="#fb923c">
+                {d.op_margin}%
+              </text>
+              <text x={cx} y={padT + plotH + 16} textAnchor="middle" fontSize="10" fontWeight="600" fill="#cbd5e1" className="svg-axis-label">
+                {d.period}
+              </text>
+            </g>
+          );
+        })}
+        <polyline fill="none" stroke="#f97316" strokeWidth="2" points={opmPoints} />
+      </svg>
+      <div className="report-svg-legend">
+        <span><i style={{ background: '#1e3a8a' }} /> 매출액(억원)</span>
+        <span><i style={{ background: '#3b82f6' }} /> 영업이익(억원)</span>
+        <span><i style={{ background: '#f97316' }} /> 영업이익률(%)</span>
+      </div>
+    </div>
+  );
+}
+
+function ValuationComparisonSvgChart({ data = [] }) {
+  if (!data || data.length < 2) return null;
+  const maxP = Math.max(...data.map((d) => d.price || 0), 100) * 1.22;
+  const rowH = 30;
+  const padT = 14;
+  const padB = 14;
+  const padL = 175;
+  const padR = 115;
+  const w = 640;
+  const h = padT + padB + data.length * rowH;
+  const barMaxW = w - padL - padR;
+  const curItem = data.find((d) => d.kind === 'current');
+  const curX = curItem ? padL + (curItem.price / maxP) * barMaxW : null;
+
+  const colorFor = (kind) => {
+    if (kind === 'current') return '#475569';
+    if (kind === 'mos') return '#10b981';
+    if (kind === 'fair') return '#ea580c';
+    return '#2563eb';
+  };
+
+  return (
+    <div className="report-svg-card">
+      <div className="report-svg-title">그림 2. 다중 모델별 적정주가 · 안전마진 적용가 및 현재가 비교</div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="report-svg-canvas">
+        {data.map((d, idx) => {
+          const y = padT + idx * rowH;
+          const bw = Math.max(6, ((d.price || 0) / maxP) * barMaxW);
+          return (
+            <g key={d.label + idx}>
+              <text x={padL - 10} y={y + 18} textAnchor="end" fontSize="10.5" fontWeight={d.kind === 'fair' ? '700' : '500'} fill="#cbd5e1" className="svg-axis-label">
+                {d.label}
+              </text>
+              <rect x={padL} y={y + 5} width={bw} height={18} rx="3" fill={colorFor(d.kind)} />
+              <text x={padL + bw + 7} y={y + 18} fontSize="10.5" fontWeight="700" fill={d.kind === 'fair' ? '#fb923c' : '#e2e8f0'} className="svg-val-label">
+                ￦{(d.price || 0).toLocaleString()} ({d.diff})
+              </text>
+            </g>
+          );
+        })}
+        {curX && (
+          <line x1={curX} y1={padT} x2={curX} y2={h - padB} stroke="#94a3b8" strokeDasharray="3,3" strokeWidth="1.2" />
+        )}
+      </svg>
+    </div>
+  );
+}
+
+export default function ReportViewer({
+  report,
+  sources = [],
   kpis = null,
-  isAnalyzing, 
-  onSaveReport, 
-  isSaved = false 
+  chartData = null,
+  pdfFilename = '',
+  isAnalyzing,
+  onSaveReport,
+  isSaved = false
 }) {
   const [copied, setCopied] = useState(false);
 
-  // 프론트엔드 마크다운 테이블 보정 (빈 유령 행 및 <br> 태그 노출 방지)
   const formatReportMarkdown = (text) => {
     if (!text) return '';
     let formatted = text;
-    // HTML <br> 태그가 그대로 글자로 노출되지 않도록 구분자로 치환
     formatted = formatted.replace(/<br\s*\/?>\s*·\s*/gi, ' / · ');
     formatted = formatted.replace(/<br\s*\/?>/gi, ' / ');
-    // 같은 줄에 두 테이블 행이 붙은 경우만 분리 (\n 제외, 수평 공백만 매칭)
     formatted = formatted.replace(/\|[ \t]+\|(?=[ \t]*[^ \t\n|])/g, '|\n|');
     formatted = formatted.replace(/([^\n])\n(###?\s+)/g, '$1\n\n$2');
     return formatted;
   };
 
   const processedReport = report ? formatReportMarkdown(report) : null;
+  const effectiveFilename = pdfFilename || `AI_주식분석_종합심층리포트_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
 
-  // 본문 복사
   const handleCopy = () => {
     if (!report) return;
     navigator.clipboard.writeText(report);
@@ -46,23 +157,27 @@ export default function ReportViewer({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // .md 다운로드
   const handleDownload = () => {
     if (!report) return;
     const blob = new Blob([report], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `AI_주식분석_리포트_${new Date().toISOString().slice(0,10)}.md`;
+    link.download = `${effectiveFilename}.md`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
 
-  // PDF 인쇄
+  // PDF 인쇄 시 브라우저 기본 저장 파일명을 '<종목명>_<코드>_종합심층리포트(_수정판)_<YYYYMMDD>.pdf'로 자동 지정
   const handlePrintPdf = () => {
+    const prevTitle = document.title;
+    document.title = effectiveFilename;
     window.print();
+    setTimeout(() => {
+      document.title = prevTitle;
+    }, 800);
   };
 
   return (
@@ -70,19 +185,18 @@ export default function ReportViewer({
       <div className="card-header-bar no-print">
         <div className="card-title">
           <FileCheck size={18} />
-          <span>팩트체크 최종 분석 리포트 (Verified Investment Report)</span>
+          <span>팩트체크 최종 분석 리포트 {pdfFilename.includes('수정판') ? '(첨부 검증 수정판)' : '(Verified Investment Report)'}</span>
         </div>
-        
+
         {report && (
           <div className="report-header-actions">
             <span className="badge-verified">
-              ✓ 1차 출처 팩트 검증 완료
+              ✓ 1차/2차 출처 등급 및 앵커 정합성 검증 완료
             </span>
 
-            {/* 저장 및 내보내기 툴바 */}
             <div className="report-action-buttons">
               {onSaveReport && (
-                <button 
+                <button
                   className={`action-btn action-btn-save ${isSaved ? 'saved' : ''}`}
                   onClick={() => onSaveReport(report)}
                   disabled={isSaved}
@@ -92,9 +206,9 @@ export default function ReportViewer({
                 </button>
               )}
 
-              <button className="action-btn action-btn-pdf" onClick={handlePrintPdf} title="PDF로 인쇄/저장">
+              <button className="action-btn action-btn-pdf" onClick={handlePrintPdf} title={`${effectiveFilename}.pdf 파일명으로 저장`}>
                 <Printer size={15} />
-                <span>PDF 내보내기</span>
+                <span>PDF 저장 ({effectiveFilename.includes('수정판') ? '수정판 PDF' : 'PDF'})</span>
               </button>
 
               <button className="action-btn" onClick={handleDownload} title=".md 마크다운 파일 다운로드">
@@ -111,19 +225,18 @@ export default function ReportViewer({
         )}
       </div>
 
-      {/* 인쇄 전용 증권사 리서치 헤더 */}
       {report && (
         <div className="print-only-header">
           <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#1e3a8a', letterSpacing: '0.04em', marginBottom: '4px' }}>
-            EQUITY RESEARCH · 기업 종합 심층 분석 리포트
+            EQUITY RESEARCH · {effectiveFilename.includes('수정판') ? '첨부 리포트 전수 팩트체크 및 수정판 종합 보고서' : '공식 매체 팩트체크 기업 종합 심층 리포트'}
           </div>
           {kpis ? (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', borderBottom: '2px solid #0f172a', paddingBottom: '8px' }}>
               <span style={{ fontSize: '1.45rem', fontWeight: 800, color: '#0f172a' }}>
                 {kpis.symbol} ({kpis.ticker})
               </span>
-              <span style={{ fontSize: '0.82rem', color: '#475569' }}>
-                기준일: {kpis.price_date} | 업종: {kpis.sector}
+              <span style={{ fontSize: '0.8rem', color: '#475569' }}>
+                {kpis.price_date} | {kpis.sector}
               </span>
             </div>
           ) : (
@@ -133,34 +246,6 @@ export default function ReportViewer({
       )}
 
       <div className="report-content">
-        {kpis && report && (
-          <div className="kpi-summary-strip">
-            <div className="kpi-cell">
-              <span className="kpi-label">현재가 ({kpis.change})</span>
-              <strong className="kpi-value">{kpis.price}</strong>
-            </div>
-            <div className="kpi-cell">
-              <span className="kpi-label">시가총액</span>
-              <strong className="kpi-value">{kpis.market_cap}</strong>
-            </div>
-            <div className="kpi-cell">
-              <span className="kpi-label">52주 최고 / 최저</span>
-              <strong className="kpi-value">{kpis.range_52w}</strong>
-            </div>
-            <div className="kpi-cell">
-              <span className="kpi-label">PER / PBR</span>
-              <strong className="kpi-value">{kpis.per_pbr}</strong>
-            </div>
-            <div className="kpi-cell">
-              <span className="kpi-label">ROE</span>
-              <strong className="kpi-value">{kpis.roe}</strong>
-            </div>
-            <div className="kpi-cell">
-              <span className="kpi-label">배당수익률 (DPS)</span>
-              <strong className="kpi-value">{kpis.dividend}</strong>
-            </div>
-          </div>
-        )}
         {isAnalyzing && !report && (
           <div style={{ padding: '20px 0' }}>
             <div className="skeleton-line" style={{ width: '45%' }}></div>
@@ -172,13 +257,49 @@ export default function ReportViewer({
 
         {!isAnalyzing && !report && (
           <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-muted)' }}>
-            상단에 RICE 프롬프트를 입력하고 분석을 실행하면 공신력 있는 팩트 데이터 기반 최종 리포트가 렌더링됩니다.
+            상단에서 종목명(단일/복수)을 입력하거나 기존 PDF 리포트를 업로드하면 5대 기업유형·경쟁사 비교·다중모델 밸류에이션·차트가 통합된 리포트가 생성됩니다.
+          </div>
+        )}
+
+        {kpis && report && (
+          <div className="kpi-summary-strip">
+            <div className="kpi-cell">
+              <span className="kpi-label">현재가 ({kpis.change})</span>
+              <strong className="kpi-value">{kpis.price}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">가중평균 적정주가</span>
+              <strong className="kpi-value" style={{ color: '#38bdf8' }}>{kpis.fair_price || kpis.market_cap}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">안전마진 매수목표가</span>
+              <strong className="kpi-value" style={{ color: '#34d399' }}>{kpis.mos_price || kpis.range_52w}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">PER(TTM) / PBR</span>
+              <strong className="kpi-value">{kpis.per_pbr}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">ROE / 시가총액</span>
+              <strong className="kpi-value">{kpis.roe} · {kpis.market_cap}</strong>
+            </div>
+            <div className="kpi-cell">
+              <span className="kpi-label">배당수익률 (DPS)</span>
+              <strong className="kpi-value">{kpis.dividend}</strong>
+            </div>
+          </div>
+        )}
+
+        {chartData && report && (
+          <div className="report-charts-grid">
+            <FinancialTrendSvgChart data={chartData.financial_trend} />
+            <ValuationComparisonSvgChart data={chartData.valuation_models} />
           </div>
         )}
 
         {processedReport && (
           <>
-            <ReactMarkdown 
+            <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               components={{
                 table: ({ node, ...props }) => (
@@ -196,20 +317,21 @@ export default function ReportViewer({
               {processedReport}
             </ReactMarkdown>
 
-            {/* 1차 출처 증빙 섹션 */}
             {sources && sources.length > 0 && (
               <div className="source-box no-print">
                 <div className="source-title">
                   <ShieldCheck size={16} />
-                  <span>조회된 1차 공식 데이터 출처 (Ground Truth Sources)</span>
+                  <span>각주별 데이터 출처 및 등급 일람 (1차 공시 vs 2차 보도/집계)</span>
                 </div>
                 {sources.map((src, i) => (
                   <div key={i} className="source-item">
-                    <span style={{ color: 'var(--accent-cyan)' }}>• [{src.category}]</span>
+                    <span style={{ color: src.category?.includes('1차') ? '#34d399' : 'var(--accent-cyan)', fontWeight: 600 }}>
+                      • [{src.category}]
+                    </span>
                     <span>{src.title}</span>
                     {src.url && (
                       <a href={src.url} target="_blank" rel="noopener noreferrer" style={{ marginLeft: '6px' }}>
-                        [원문보기]
+                        [원문링크]
                       </a>
                     )}
                     <span style={{ color: 'var(--text-muted)', fontSize: '0.76rem', marginLeft: 'auto' }}>

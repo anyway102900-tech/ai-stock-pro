@@ -1180,6 +1180,62 @@ body {
   font-weight: 700;
 }
 
+/* 리포트 내장 SVG 차트 그리드 (화면 & PDF 인쇄 겸용) */
+.report-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.report-svg-card {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.report-svg-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  margin-bottom: 10px;
+}
+
+.report-svg-canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.report-svg-legend {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  margin-top: 8px;
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.report-svg-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.report-svg-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+@media (max-width: 960px) {
+  .report-charts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 테이블 첫 열(언론사/지표/회계연도) 세로 1글자 줄바꿈 현상 방지 */
 .report-content th:first-child,
 .report-content td:first-child {
@@ -1290,6 +1346,34 @@ body {
   .kpi-value {
     color: #0f172a !important;
     font-size: 8.8pt !important;
+  }
+
+  .report-charts-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+    margin-bottom: 14px !important;
+    page-break-inside: avoid !important;
+  }
+
+  .report-svg-card {
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+    padding: 8px 10px !important;
+    page-break-inside: avoid !important;
+  }
+
+  .report-svg-title {
+    color: #0f172a !important;
+    font-size: 8.5pt !important;
+  }
+
+  .report-svg-legend {
+    color: #334155 !important;
+  }
+
+  .svg-axis-label,
+  .svg-val-label {
+    fill: #0f172a !important;
   }
 
   .table-responsive {

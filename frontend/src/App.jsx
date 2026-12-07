@@ -20,6 +20,8 @@ export default function App() {
   const [report, setReport] = useState(null);
   const [sources, setSources] = useState([]);
   const [kpis, setKpis] = useState(null);
+  const [chartData, setChartData] = useState(null);
+  const [pdfFilename, setPdfFilename] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [reportCount, setReportCount] = useState(0);
@@ -195,6 +197,9 @@ export default function App() {
     setReport(null);
     setSources([]);
     setKpis(null);
+    setChartData(null);
+    setPdfFilename('');
+    setCurrentPromptStock(prompt);
 
     addLog('INFO', 'RICE 프롬프트 수신 및 요구조건 분석 시작', 'info');
 
@@ -256,9 +261,11 @@ export default function App() {
                   setReport(parsed.report);
                   setSources(parsed.sources || []);
                   setKpis(parsed.kpis || null);
+                  setChartData(parsed.chart_data || null);
+                  setPdfFilename(parsed.pdf_filename || '');
                   backendSuccess = true;
                   // 분석 완료 시 자동 저장
-                  handleSaveReport(parsed.report);
+                  handleSaveReport(parsed.report, prompt);
                 }
               } catch (e) {
                 console.error('JSON 파싱 오류:', e, dataStr);
@@ -284,6 +291,71 @@ export default function App() {
     setIsAnalyzing(false);
   };
 
+  // 첨부 PDF/MD 리포트 업로드 -> 5대 오류 전수 팩트체크 및 수정판 리포트 생성
+  const handleUploadFactcheck = async (filename, fileBase64, stockHint = '') => {
+    setIsAnalyzing(true);
+    setIsSaved(false);
+    setLogs([]);
+    setReport(null);
+    setSources([]);
+    setKpis(null);
+    setChartData(null);
+    setPdfFilename('');
+
+    addLog('UPLOAD', `첨부 리포트 수신 완료: [${filename}] 텍스트 추출 및 대상 종목 식별 중...`, 'info');
+
+    const payload = {
+      filename,
+      file_base64: fileBase64,
+      stock_hint: stockHint,
+    };
+
+    let res = null;
+    try {
+      res = await fetch(`${apiBaseUrl}/api/factcheck-upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (e) {
+      console.warn('1차 업로드 검증 호출 실패, 로컬 백엔드로 재시도:', e);
+    }
+
+    if (!res || !res.ok) {
+      try {
+        res = await fetch(`http://127.0.0.1:8000/api/factcheck-upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        console.error('로컬 업로드 검증 연결 실패:', e);
+      }
+    }
+
+    if (res && res.ok) {
+      const data = await res.json();
+      const audit = data.audit || {};
+      addLog('AUDIT', `5대 오류 전수 점검 완료 (${data.symbol} · ${data.ticker}): 정상 ${audit.pass_count || 0}건 / 교정·보완 ${audit.issue_count || 0}건`, 'success');
+      addLog('SUCCESS', `수정판 종합 심층 리포트 생성 완료 → PDF 저장 파일명: ${data.pdf_filename}.pdf`, 'success');
+      setReport(data.report);
+      setSources(data.sources || []);
+      setKpis(data.kpis || null);
+      setChartData(data.chart_data || null);
+      setPdfFilename(data.pdf_filename || '');
+      handleSaveReport(data.report, `${data.symbol} (${data.ticker})`);
+    } else {
+      let errMsg = `첨부 파일 팩트체크 실패 (상태 코드: ${res?.status || '연결불가'})`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.detail) errMsg = errJson.detail;
+      } catch (e) {}
+      addLog('ERROR', errMsg, 'error');
+    }
+
+    setIsAnalyzing(false);
+  };
+
   return (
     <div className="dashboard-container">
       <Header 
@@ -295,12 +367,18 @@ export default function App() {
 
       {activeTab === 'analyze' && (
         <>
-          <PromptInput onExecute={handleExecute} isAnalyzing={isAnalyzing} />
+          <PromptInput
+            onExecute={handleExecute}
+            onUploadFactcheck={handleUploadFactcheck}
+            isAnalyzing={isAnalyzing}
+          />
           <ExecutionConsole logs={logs} isAnalyzing={isAnalyzing} />
           <ReportViewer 
             report={report} 
             sources={sources} 
             kpis={kpis}
+            chartData={chartData}
+            pdfFilename={pdfFilename}
             isAnalyzing={isAnalyzing} 
             onSaveReport={handleSaveReport}
             isSaved={isSaved}

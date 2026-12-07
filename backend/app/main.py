@@ -5,7 +5,7 @@ from pydantic import BaseModel
 import json
 import asyncio
 
-from .agent.engine import run_agent_pipeline
+from .agent.engine import run_agent_pipeline, run_uploaded_report_factcheck
 from .services.cache_service import cache_service
 from .services.report_storage import (
     save_markdown_report,
@@ -35,6 +35,12 @@ class SaveReportRequest(BaseModel):
     content: str
     meta: dict = {}
 
+class UploadFactcheckRequest(BaseModel):
+    filename: str
+    file_base64: str = ""
+    raw_text: str = ""
+    stock_hint: str = ""
+
 @app.get("/api/health")
 def health_check():
     return {"status": "ok", "message": "AI Stock Fact-Check Agent is running"}
@@ -47,6 +53,21 @@ async def analyze_stock(req: AnalyzeRequest):
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+@app.post("/api/factcheck-upload")
+async def factcheck_uploaded_report(req: UploadFactcheckRequest):
+    try:
+        res = await run_uploaded_report_factcheck(
+            filename=req.filename,
+            file_base64=req.file_base64,
+            raw_text=req.raw_text,
+            stock_hint=req.stock_hint,
+        )
+        return {"status": "success", **res}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"첨부 리포트 검증 오류: {str(e)}")
 
 # --- 📂 리포트 보관함 API ---
 @app.get("/api/reports")
