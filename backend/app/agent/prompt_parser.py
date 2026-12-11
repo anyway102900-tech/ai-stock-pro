@@ -7,7 +7,8 @@ STOPWORDS = {
     "오늘", "오늘의", "단타", "뉴스", "시장", "조건", "5개", "7개", "전체", "모닝브리핑",
     "브리핑", "추천", "발굴", "전망", "분석", "종목", "기업", "대상", "테마", "주식", "섹터",
     "매수", "매도", "주가", "리포트", "심층", "정밀", "팩트체크", "알려줘", "해줘", "부탁해",
-    "비교", "비교해줘", "빠르게", "요약", "적정주가", "밸류에이션", "할인율", "가정"
+    "비교", "비교해줘", "빠르게", "요약", "적정주가", "밸류에이션", "할인율", "가정", "성장률",
+    "영구성장률", "안전마진", "재계산", "WACC", "DCF", "SWOT"
 }
 
 _SORTED_STOCK_NAMES: List[str] = sorted(
@@ -16,9 +17,65 @@ _SORTED_STOCK_NAMES: List[str] = sorted(
     reverse=True
 )
 
+OVERSEAS_STOCK_KEYWORDS = {
+    "NVDA", "AAPL", "TSLA", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "AVGO", "AMD",
+    "PLTR", "NFLX", "INTC", "QCOM", "ASML", "TSM", "BRK", "QQQ", "SPY", "SOXL",
+    "TQQQ", "SQQQ", "SCHD", "JEPI", "JEPQ", "VOO", "IVV", "TLT", "ARKK",
+    "엔비디아", "애플", "테슬라", "마이크로소프트", "알파벳", "아마존", "메타",
+    "브로드컴", "팔란티어", "넷플릭스", "버크셔해서웨이", "미국주식", "해외주식", "해외ETF"
+}
+
+KRX_ETF_ISSUERS = ("KODEX", "TIGER", "ACE", "SOL", "PLUS", "ARIRANG", "KBSTAR", "RISE", "HANARO", "TIMEFOLIO", "KOSEF")
+
 
 def _strip_josa(word: str) -> str:
     return re.sub(r'(은|는|이|가|을|를|의|도|만|과|와|으로|로)$', '', word)
+
+
+def parse_custom_valuation_params(text: str) -> Dict[str, float]:
+    """프롬프트 내 사용자 지정 가정값(성장률, 할인율/WACC, 영구성장률, 안전마진) 추출"""
+    params: Dict[str, float] = {}
+
+    patterns = [
+        ("terminal_g_pct", r"(?:\[영구성장률:|영구성장률\s*[:=]?\s*)([0-9]+(?:\.[0-9]+)?)\s*%?\]?"),
+        ("growth_pct", r"(?:\[성장률:|(?<!영구)성장률\s*[:=]?\s*)([0-9]+(?:\.[0-9]+)?)\s*%?\]?"),
+        ("discount_pct", r"(?:\[할인율:|(?:할인율|WACC|요구수익률)\s*[:=]?\s*)([0-9]+(?:\.[0-9]+)?)\s*%?\]?"),
+        ("mos_pct", r"(?:\[안전마진:|안전마진(?:율)?\s*[:=]?\s*)([0-9]+(?:\.[0-9]+)?)\s*%?\]?"),
+    ]
+    for key, pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            try:
+                val = float(m.group(1))
+                if 0.1 <= val <= 70.0:
+                    params[key] = val
+            except Exception:
+                pass
+    return params
+
+
+def _detect_overseas_or_daytrade(clean_text: str) -> str:
+    """When to Use 가드레일: 미국 주식·해외 ETF 및 당일 단타 트레이딩 브리핑 요청 감지"""
+    upper_t = clean_text.upper()
+    has_krx_etf_prefix = any(iss in upper_t for iss in KRX_ETF_ISSUERS)
+
+    # 당일 단타·스캘핑 브리핑 감지
+    if any(k in clean_text for k in ["당일 단타", "오늘 단타", "단타 추천", "단타 종목", "스캘핑", "데이트레이딩", "단타 브리핑", "단타 모닝브리핑"]):
+        return "UNSUPPORTED_DAYTRADE"
+
+    # 한국 상장 ETF(예: TIGER 미국나스닥100)가 아닌 순수 해외 주식/해외 ETF 요청 감지
+    if not has_krx_etf_prefix:
+        if any(k in clean_text for k in ["미국 주식", "미국주식", "해외 주식", "해외주식", "해외 ETF", "해외ETF", "나스닥 종목"]):
+            return "UNSUPPORTED_OVERSEAS"
+        tokens = [
+            _strip_josa(re.sub(r"[^가-힣A-Za-z0-9]", "", tok))
+            for tok in re.split(r"[\s,;/|+()]+", clean_text)
+            if tok.strip()
+        ]
+        for tok in tokens:
+            if tok.upper() in OVERSEAS_STOCK_KEYWORDS or tok in OVERSEAS_STOCK_KEYWORDS:
+                return "UNSUPPORTED_OVERSEAS"
+    return ""
 
 
 def extract_multiple_symbols(prompt_text: str) -> List[str]:
@@ -51,9 +108,9 @@ def extract_multiple_symbols(prompt_text: str) -> List[str]:
                     found.append(sym)
                 occupied_spans.append((m.start(), m.end()))
 
-    # 3. 긴 프롬프트(RICE 템플릿)가 아닌 일반 입력에서 쉼표/VS/슬래시/공백 기반 KRX 전 종목 매칭
+    # 3. 일반 입력에서 쉼표/VS/슬래시/공백 기반 KRX 전 종목 매칭
     is_rice = any(k in cleaned for k in ["R (Role)", "I (Instruction)", "E (Example)"])
-    if not is_rice and len(cleaned) <= 120:
+    if not is_rice and len(cleaned) <= 160:
         upper_text = cleaned.upper()
         tokens = [_strip_josa(re.sub(r'[^가-힣A-Za-z0-9]', '', tok)) for tok in re.split(r'[\s,;/|+]+|(?i:\bvs\.?\b)', cleaned) if tok.strip()]
         token_upper_set = {t.upper() for t in tokens if t}
@@ -80,23 +137,45 @@ def extract_multiple_symbols(prompt_text: str) -> List[str]:
 
 def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
     """
-    명세서 Step 1:
+    명세서 Step 1 & When to Use:
+      - 해외 주식/ETF 및 당일 단타 브리핑 제외 가드레일 (UNSUPPORTED_OVERSEAS / UNSUPPORTED_DAYTRADE)
       - 종목 수 분기 (1개 단일 종목 vs 2개 이상 복수 종목 비교 COMPARE)
       - 3대 분석 모드 분기: DEFAULT(종합 리포트) / SWOT_QUICK(SWOT 빠른 요약) / DCF_VALUATION(DCF·밸류 정밀)
-      - 투자 맥락(기간·관점) 및 기존 RICE 메뉴 하위 호환 파싱
+      - 사용자 가정값 오버라이드(성장률/할인율/영구성장률/안전마진) 추출
     """
     cleaned_prompt = prompt_text.strip()
     is_rice_format = any(k in cleaned_prompt for k in ["R (Role)", "I (Instruction)", "E (Example)", "출력 형식"])
 
-    # 1. 3대 분석 모드 감지
-    report_mode = "DEFAULT"  # DEFAULT | SWOT_QUICK | DCF_VALUATION
+    # 1. 사용자 지정 밸류에이션 가정값 추출
+    custom_params = parse_custom_valuation_params(cleaned_prompt)
+
+    # 2. 3대 분석 모드 감지
+    report_mode = "DEFAULT"
     if any(k in cleaned_prompt for k in ["SWOT만", "빠르게", "빠른 요약", "요약만", "강점/리스크만", "[모드:SWOT]"]):
         report_mode = "SWOT_QUICK"
     elif any(k in cleaned_prompt for k in ["DCF 정밀", "적정주가만", "가정 확인", "할인율 조정", "밸류에이션만", "밸류 정밀", "[모드:DCF]"]):
         report_mode = "DCF_VALUATION"
 
-    # 모드 태그 제거 후 종목 추출
-    clean_for_sym = re.sub(r'\[모드:[A-Z_]+\]', '', cleaned_prompt).strip()
+    # 모드·가정 태그 및 가정 수식어 제거 후 순수 종목 텍스트 확보
+    clean_for_sym = re.sub(r'\[(?:모드|성장률|할인율|영구성장률|안전마진):[^\]]+\]', '', cleaned_prompt)
+    clean_for_sym = re.sub(r'(?:영구성장률|성장률|할인율|WACC|요구수익률|안전마진(?:율)?)\s*[:=]?\s*[0-9]+(?:\.[0-9]+)?\s*%?', '', clean_for_sym, flags=re.IGNORECASE).strip()
+
+    # 3. When to Use 범위 가드레일 점검
+    unsupported_flag = _detect_overseas_or_daytrade(clean_for_sym)
+    if unsupported_flag:
+        return {
+            "menu_type": unsupported_flag,
+            "report_mode": report_mode,
+            "horizon": "6개월~1년 (기본)",
+            "sector": "KRX",
+            "style": "VALUE",
+            "top_n": 5,
+            "symbol": clean_for_sym[:30] or cleaned_prompt[:30],
+            "symbols": [clean_for_sym[:30] or cleaned_prompt[:30]],
+            "custom_params": custom_params,
+            "budget": 10_000_000,
+            "raw_prompt": prompt_text,
+        }
 
     # 투자 맥락 추출 (기본: 6개월~1년, 중위험·중수익)
     horizon = "6개월~1년 (기본)"
@@ -121,14 +200,11 @@ def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
         menu_type = "DISCOVERY"
     elif is_rice_format and any(k in clean_for_sym for k in ["듀퐁", "DuPont", "재무 분석", "재무 종합분석"]):
         menu_type = "FINANCIAL"
-    elif any(k in clean_for_sym for k in ["모닝브리핑", "단타 모닝브리핑", "새벽 공시"]):
-        menu_type = "MORNING"
     elif any(k in clean_for_sym for k in ["포트폴리오 구성", "1000만원", "자산배분", "리밸런싱"]):
         menu_type = "PORTFOLIO"
     elif any(k in clean_for_sym for k in ["ETF", "총보수", "TER", "추종 지수", "추적오차"]):
         menu_type = "ETF"
 
-    # 섹터 감지
     sector = "AI"
     if any(k in clean_for_sym for k in ["에너지", "원자력", "원전", "핵융합", "태양광", "풍력", "수소", "전력망", "전력", "발전", "신재생"]):
         sector = "ENERGY"
@@ -143,7 +219,6 @@ def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
     elif any(k in clean_for_sym for k in ["플랫폼", "인터넷", "게임", "엔터", "콘텐츠"]):
         sector = "PLATFORM"
 
-    # 복수 종목 및 단일 종목 추출
     symbols = extract_multiple_symbols(clean_for_sym)
     symbol = symbols[0] if symbols else None
 
@@ -171,10 +246,10 @@ def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
                 if len(symbols) >= 2:
                     menu_type = "COMPARE"
 
-    if not symbol and menu_type not in ("DISCOVERY", "MORNING"):
+    if not symbol and menu_type != "DISCOVERY":
         for raw_tok in clean_for_sym.split():
             tok_clean = _strip_josa(re.sub(r'[^가-힣A-Za-z0-9&\.\-]', '', raw_tok))
-            if len(tok_clean) >= 2 and tok_clean not in STOPWORDS:
+            if len(tok_clean) >= 2 and tok_clean not in STOPWORDS and not tok_clean.isdigit():
                 symbol = tok_clean
                 symbols = [symbol]
                 break
@@ -188,8 +263,6 @@ def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
             symbol = "삼성바이오로직스"
         elif sector == "DEFENSE":
             symbol = "한화에어로스페이스"
-        elif menu_type == "MORNING":
-            symbol = "HD현대일렉트릭"
         elif menu_type == "DISCOVERY":
             symbol = "SK텔레콤" if style == "VALUE" else "리노공업"
         else:
@@ -210,6 +283,7 @@ def parse_rice_prompt(prompt_text: str) -> Dict[str, Any]:
         "top_n": top_n,
         "symbol": symbol,
         "symbols": symbols,
+        "custom_params": custom_params,
         "budget": budget,
-        "raw_prompt": prompt_text
+        "raw_prompt": prompt_text,
     }

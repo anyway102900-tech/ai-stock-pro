@@ -6,6 +6,7 @@ import json
 import asyncio
 
 from .agent.engine import run_agent_pipeline, run_uploaded_report_factcheck
+from .tools.gdrive_monitor import sync_all_monitoring_folder_to_snapshot, list_monitoring_folder_files
 from .services.cache_service import cache_service
 from .services.report_storage import (
     save_markdown_report,
@@ -127,6 +128,21 @@ def search_stocks(q: str = ""):
 def clear_cache():
     cache_service.clear()
     return {"status": "success", "message": "캐시가 초기화되었습니다."}
+
+@app.get("/api/gdrive/status")
+def get_gdrive_status():
+    files = list_monitoring_folder_files(force_refresh=False)
+    return {
+        "status": "ok",
+        "folder_name": "관심종목 공시·뉴스 모니터링 리포트",
+        "file_count": len(files),
+        "files": [{"name": f.get("name", ""), "modifiedTime": f.get("modifiedTime", "")} for f in files[:15]],
+    }
+
+@app.post("/api/gdrive/sync")
+def sync_gdrive_monitoring():
+    res = sync_all_monitoring_folder_to_snapshot()
+    return {"status": "success", **res}
 
 if __name__ == "__main__":
     import uvicorn

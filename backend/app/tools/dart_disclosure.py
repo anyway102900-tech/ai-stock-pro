@@ -8,7 +8,9 @@ dart_disclosure.py
 - 가짜 추정치 없는 100% 실측 재무 안정성 지표 (부채비율 / 당좌비율 / 유보율)
 """
 
+import re
 import requests
+from bs4 import BeautifulSoup
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 from ..config import CACHE_TTL_FINANCIAL
@@ -26,9 +28,134 @@ def _parse_num(v: str) -> Optional[float]:
         return None
 
 
+def _fetch_wisereport_deep_financials(code: str) -> Dict[str, Any]:
+    """
+    Wisereport 공식 재무분석(cF1001) 및 기업개요(c1020001)에서 정밀 현금흐름·자본·매출비중 실측치 수집:
+      - 영업활동현금흐름(OCF), CAPEX, 잉여현금흐름(FCF), 이자발생부채, 자산총계, 자본총계
+      - 현금배당성향(%), 발행주식수(보통주)
+      - 주요제품 매출구성(%)
+    """
+    out: Dict[str, Any] = {
+        "ocf_latest": None,
+        "capex_latest": None,
+        "fcf_latest": None,
+        "fcf_history": [],
+        "interest_debt": None,
+        "total_assets": None,
+        "total_equity": None,
+        "payout_ratio": "비공시",
+        "shares_outstanding": None,
+        "product_mix": "비공시",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Referer": f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}",
+    }
+    try:
+        r_base = requests.get(
+            f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}",
+            headers=headers,
+            timeout=2.5,
+        )
+        if r_base.status_code == 200:
+            enc_m = re.findall(r"encparam\s*:\s*'([^']+)'", r_base.text)
+            id_m = re.findall(r"id\s*:\s*'([^']+)'", r_base.text)
+            if enc_m:
+                ajax_url = (
+                    f"https://navercomp.wisereport.co.kr/v2/company/ajax/cF1001.aspx"
+                    f"?cmp_cd={code}&fin_typ=0&freq_typ=Y&encparam={enc_m[0]}&id={id_m[0] if id_m else ''}"
+                )
+                ra = requests.get(ajax_url, headers=headers, timeout=2.5)
+                if ra.status_code == 200:
+                    soup = BeautifulSoup(ra.text, "html.parser")
+                    col_headers = [
+                        th.get_text(" ", strip=True)
+                        for th in soup.select("thead tr:nth-of-type(2) th")
+                    ]
+
+                    def _extract_row_series(row_label_exact: str) -> List[Optional[float]]:
+                        for tr in soup.select("tbody tr"):
+                            th = tr.find("th")
+                            if not th:
+                                continue
+                            lbl = th.get_text(" ", strip=True)
+                            if lbl == row_label_exact or lbl.startswith(row_label_exact):
+                                return [_parse_num(td.get_text(" ", strip=True)) for td in tr.find_all("td")]
+                        return []
+
+                    def _latest_confirmed(vals: List[Optional[float]]) -> Optional[float]:
+                        # 확정 결산 열(E 컨센서스 제외 우선, 없으면 유효 마지막 값)
+                        confirmed = []
+                        for idx, v in enumerate(vals):
+                            h_txt = col_headers[idx] if idx < len(col_headers) else ""
+                            if v is not None and "(E)" not in h_txt:
+                                confirmed.append(v)
+                        if confirmed:
+                            return confirmed[-1]
+                        non_null = [v for v in vals if v is not None]
+                        return non_null[-1] if non_null else None
+
+                    ocf_vals = _extract_row_series("영업활동현금흐름")
+                    capex_vals = _extract_row_series("CAPEX")
+                    fcf_vals = _extract_row_series("FCF")
+                    debt_vals = _extract_row_series("이자발생부채")
+                    asset_vals = _extract_row_series("자산총계")
+                    eq_vals = _extract_row_series("자본총계(지배)") or _extract_row_series("자본총계")
+                    payout_vals = _extract_row_series("현금배당성향")
+                    shares_vals = _extract_row_series("발행주식수(보통주)")
+
+                    out["ocf_latest"] = _latest_confirmed(ocf_vals)
+                    out["capex_latest"] = _latest_confirmed(capex_vals)
+                    out["fcf_latest"] = _latest_confirmed(fcf_vals)
+                    out["fcf_history"] = [
+                        v for idx, v in enumerate(fcf_vals)
+                        if v is not None and "(E)" not in (col_headers[idx] if idx < len(col_headers) else "")
+                    ][-3:]
+                    out["interest_debt"] = _latest_confirmed(debt_vals)
+                    out["total_assets"] = _latest_confirmed(asset_vals)
+                    out["total_equity"] = _latest_confirmed(eq_vals)
+
+                    po_v = _latest_confirmed(payout_vals)
+                    if po_v is not None:
+                        out["payout_ratio"] = f"{po_v:.2f}%"
+
+                    sh_v = _latest_confirmed(shares_vals)
+                    if sh_v is not None and sh_v > 0:
+                        out["shares_outstanding"] = int(round(sh_v))
+    except Exception as e:
+        print(f"[Wisereport Deep CF Fallback] {code}: {e}")
+
+    # 주요제품 매출구성 (%) 수집
+    try:
+        r_corp = requests.get(
+            f"https://navercomp.wisereport.co.kr/v2/company/c1020001.aspx?cmp_cd={code}",
+            headers=headers,
+            timeout=2.2,
+        )
+        if r_corp.status_code == 200:
+            soup_c = BeautifulSoup(r_corp.text, "html.parser")
+            for tb in soup_c.find_all("table"):
+                txt = tb.get_text(" ", strip=True)
+                if "제품명" in txt and "구성비" in txt:
+                    mix_items = []
+                    for tr in tb.select("tbody tr")[:4]:
+                        tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                        if len(tds) >= 2 and tds[0] and tds[1]:
+                            pct = _parse_num(tds[1])
+                            if pct is not None and pct > 0:
+                                mix_items.append(f"{tds[0]} {pct:.1f}%")
+                    if mix_items:
+                        out["product_mix"] = " · ".join(mix_items[:3])
+                    break
+    except Exception:
+        pass
+
+    return out
+
+
 def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False, archetype: str = "OPERATING") -> Dict[str, Any]:
     code = resolve_ticker(symbol_or_name)
-    cache_key = f"fin_table_v3_{code}_{archetype}"
+    cache_key = f"fin_table_v4_{code}_{archetype}"
 
     if not force_refresh:
         cached = cache_service.get("financial", cache_key)
@@ -459,6 +586,9 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False, arch
                 )
     fin_narrative = " ".join(fin_narrative_parts)
 
+    deep_cf = _fetch_wisereport_deep_financials(code)
+    latest_full_rev = _parse_num(full_year_records[-1]["revenue"]) if full_year_records else None
+
     result = {
         "symbol": symbol_or_name,
         "ticker": code,
@@ -470,7 +600,7 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False, arch
         "yoy_metrics": yoy_metrics,
         "latest_q_yoy": latest_q_yoy,
         "fin_narrative": fin_narrative,
-        "dps_history": " → ".join(dps_history[-3:]) if dps_history else "N/A",
+        "dps_history": " → ".join(dps_history[-3:]) if dps_history else "비공시",
         "revenue_cagr_3y": cagr["revenue"],
         "op_income_cagr_3y": cagr["op_income"],
         "net_income_cagr_3y": cagr["net_income"],
@@ -481,6 +611,15 @@ def fetch_financial_facts(symbol_or_name: str, force_refresh: bool = False, arch
         "debt_ratio": stability["debt_ratio"],
         "quick_ratio": stability["quick_ratio"],
         "reserve_ratio": stability["reserve_ratio"],
+        "ocf_latest": deep_cf["ocf_latest"],
+        "capex_latest": deep_cf["capex_latest"],
+        "fcf_latest": deep_cf["fcf_latest"],
+        "fcf_history": deep_cf["fcf_history"],
+        "interest_debt": deep_cf["interest_debt"],
+        "payout_ratio": deep_cf["payout_ratio"],
+        "shares_outstanding": deep_cf["shares_outstanding"],
+        "product_mix": deep_cf["product_mix"],
+        "latest_annual_revenue_uk": latest_full_rev,
         # 하위 호환 키 유지 (가짜 문구 없이 실측치 전달)
         "current_ratio": stability["quick_ratio"],
         "interest_coverage": stability["reserve_ratio"],
