@@ -26,6 +26,7 @@ export default function App() {
   const [isSaved, setIsSaved] = useState(false);
   const [reportCount, setReportCount] = useState(0);
   const [currentPromptStock, setCurrentPromptStock] = useState('');
+  const [serverState, setServerState] = useState('warming'); // 'warming' | 'online' | 'local'
 
   const apiBaseUrl = import.meta.env.VITE_API_URL || 'https://ai-stock-backend-4d3m.onrender.com';
 
@@ -53,8 +54,30 @@ export default function App() {
     }
   };
 
+  // 앱 접속 즉시 백그라운드 서버 예열(Render 무료 슬립 선제 해제) 및 보관함 개수 조회
   useEffect(() => {
+    let mounted = true;
+    const warmUpBackend = async () => {
+      try {
+        const res = await fetch(`${apiBaseUrl}/api/health`);
+        if (res.ok && mounted) {
+          setServerState('online');
+          return;
+        }
+      } catch (e) {}
+      try {
+        const localRes = await fetch('http://127.0.0.1:8000/api/health');
+        if (localRes.ok && mounted) {
+          setServerState('local');
+          return;
+        }
+      } catch (e) {}
+    };
+    warmUpBackend();
     updateReportCount();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   const addLog = (tag, message, type = 'info') => {
@@ -63,16 +86,42 @@ export default function App() {
     setLogs((prev) => [...prev, { time: timeStr, tag, message, type }]);
   };
 
-  // 리포트 보관함에 저장하기 (.md)
-  const handleSaveReport = async (reportText, fallbackPrompt = '') => {
+  // 리포트 보관함에 저장하기 (.md) — 신형 # cospi 및 KPI 페이로드 완벽 연동
+  const handleSaveReport = async (reportText, fallbackPrompt = '', kpisHint = null) => {
     if (!reportText) return;
 
-    let symbol = '종목분석';
-    let ticker = '';
+    const effKpis = kpisHint || kpis;
+    let symbol = effKpis?.symbol || '종목분석';
+    let ticker = effKpis?.ticker || '';
 
-    // 1. 프롬프트 텍스트에서 1차 종목명/코드 추출
-    const pText = fallbackPrompt || currentPromptStock;
-    if (pText) {
+    // 1. 리포트 본문 대제목에서 추출 (신형: # 📋 일진파워(094820, KOSDAQ) | ... / 구형: # 📋 [일진파워 (094820)])
+    const cospiTitle = reportText.match(/#\s*📋\s*([가-힣A-Za-z0-9&.\-_]+)\s*\(\s*([0-9A-Za-z]{6})\s*(?:,\s*(?:KOSPI|KOSDAQ))?\s*\)/);
+    if (cospiTitle) {
+      symbol = cospiTitle[1].trim();
+      ticker = cospiTitle[2].trim();
+    } else {
+      const cmpTitle = reportText.match(/#\s*📋\s*\[복수 종목 정밀 비교\]\s*([^\n|]+)/);
+      if (cmpTitle) {
+        symbol = cmpTitle[1].trim().slice(0, 28);
+      } else {
+        const titleMatch = reportText.match(/📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]/);
+        if (titleMatch) {
+          const rawSym = titleMatch[1].trim();
+          const rawTick = titleMatch[2] ? titleMatch[2].trim() : '';
+          if (/^[0-9A-Za-z]{6}$/.test(rawSym) && CODE_TO_NAME[rawSym]) {
+            symbol = CODE_TO_NAME[rawSym];
+            ticker = rawSym;
+          } else if (rawSym !== '종목분석' && rawSym !== '종목') {
+            symbol = rawSym;
+            if (rawTick) ticker = rawTick;
+          }
+        }
+      }
+    }
+
+    // 2. 프롬프트 텍스트 폴백
+    const pText = (fallbackPrompt || currentPromptStock || '').replace(/\[[^\]]+\]/g, '').trim();
+    if ((!symbol || symbol === '종목분석') && pText) {
       const codeInPrompt = pText.match(/\b([0-9A-Za-z]{6})\b/);
       if (codeInPrompt && CODE_TO_NAME[codeInPrompt[1]]) {
         ticker = codeInPrompt[1];
@@ -86,21 +135,6 @@ export default function App() {
       }
     }
 
-    // 2. 리포트 본문 대제목에서 추출 (예: # 📋 [SAMG엔터 (419530)] 또는 📋 [클래시스])
-    const titleMatch = reportText.match(/📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]/);
-    if (titleMatch) {
-      const rawSym = titleMatch[1].trim();
-      const rawTick = titleMatch[2] ? titleMatch[2].trim() : '';
-      if (/^[0-9A-Za-z]{6}$/.test(rawSym) && CODE_TO_NAME[rawSym]) {
-        symbol = CODE_TO_NAME[rawSym];
-        ticker = rawSym;
-      } else if (rawSym !== '종목분석' && rawSym !== '종목') {
-        symbol = rawSym;
-        if (rawTick) ticker = rawTick;
-      }
-    }
-
-    // 3. 종목코드만 있는 경우 한글 종목명 역변환
     if (/^[0-9A-Za-z]{6}$/.test(symbol) && CODE_TO_NAME[symbol]) {
       ticker = symbol;
       symbol = CODE_TO_NAME[symbol];
@@ -109,36 +143,43 @@ export default function App() {
       ticker = krxStocks[symbol];
     }
 
-    // 4. 가격 추출
-    let price = 'N/A';
-    const priceTableMatch = reportText.match(/\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)/);
-    if (priceTableMatch) {
-      price = priceTableMatch[1].endsWith('원') ? priceTableMatch[1] : `${priceTableMatch[1]}원`;
-    } else {
-      const priceTextMatch = reportText.match(/(?:현재가|체결가)[^0-9\n]*([0-9,]+원)/);
-      if (priceTextMatch) price = priceTextMatch[1];
+    // 3. 가격 추출
+    let price = effKpis?.price && effKpis.price !== '조회 실패' ? effKpis.price : 'N/A';
+    if (price === 'N/A') {
+      const cospiPrice = reportText.match(/\|\s*\*\*현재가\s*\/\s*시가총액\*\*\s*\|\s*\*\*￦([0-9,]+)\*\*/);
+      if (cospiPrice) {
+        price = `￦${cospiPrice[1]}`;
+      } else {
+        const priceTableMatch = reportText.match(/\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)/);
+        if (priceTableMatch) {
+          price = priceTableMatch[1].endsWith('원') ? priceTableMatch[1] : `${priceTableMatch[1]}원`;
+        }
+      }
     }
 
-    // 5. PER / PBR 추출
+    // 4. PER / PBR 추출
     let per = 'N/A';
     let pbr = 'N/A';
-    const perPbrMatch = reportText.match(/\|\s*\*\*PER\s*\/\s*PBR\*\*\s*\|\s*([0-9.]+배?)\s*\/\s*([0-9.]+배?)/);
-    if (perPbrMatch) {
-      per = perPbrMatch[1].includes('배') ? perPbrMatch[1] : `${perPbrMatch[1]}배`;
-      pbr = perPbrMatch[2].includes('배') ? perPbrMatch[2] : `${perPbrMatch[2]}배`;
+    const cospiMult = reportText.match(/\|\s*\*\*PER(?:\([^)]+\))?\s*\/\s*PBR(?:\([^)]+\))?\*\*\s*\|\s*\*\*([0-9.]+배|적자\(산출 불가\))[^|]*?\*\*\s*\/\s*\*\*([0-9.]+배)\*\*/);
+    if (cospiMult) {
+      per = cospiMult[1].includes('적자') ? '적자' : cospiMult[1];
+      pbr = cospiMult[2];
     } else {
-      const perMatch = reportText.match(/PER[^0-9\n]*([0-9.]+배)/);
+      const perMatch = reportText.match(/PER(?:\([^)]+\))?[^0-9\n]{0,15}([0-9.]+배)/);
       if (perMatch) per = perMatch[1];
-      const pbrMatch = reportText.match(/PBR[^0-9\n]*([0-9.]+배)/);
+      const pbrMatch = reportText.match(/PBR(?:\([^)]+\))?[^0-9\n]{0,15}([0-9.]+배)/);
       if (pbrMatch) pbr = pbrMatch[1];
     }
 
-    // 6. 투자 등급 추출
+    // 5. 투자 등급 추출 (신형 5단계 최우선)
     let verdict = '분석완료';
-    if (reportText.includes('적극 매수') || reportText.includes('Strong Buy')) verdict = '적극매수';
-    else if (reportText.includes('분할 매수') || reportText.includes('Buy')) verdict = '분할매수';
-    else if (reportText.includes('투자 부적합') || reportText.includes('Unsuitable')) verdict = '투자주의';
-    else if (reportText.includes('중립') || reportText.includes('Neutral')) verdict = '중립';
+    const cospiVerdict = reportText.match(/\*\*\[(강력매수|매수|분할접근|중립·관망|매도·주의)\]\*\*/);
+    if (cospiVerdict) {
+      verdict = cospiVerdict[1];
+    } else if (reportText.includes('강력매수') || reportText.includes('적극 매수')) verdict = '강력매수';
+    else if (reportText.includes('분할접근') || reportText.includes('분할 매수')) verdict = '분할접근';
+    else if (reportText.includes('매도·주의') || reportText.includes('투자 부적합')) verdict = '매도·주의';
+    else if (reportText.includes('중립')) verdict = '중립·관망';
 
     const meta = {
       symbol,
@@ -201,7 +242,10 @@ export default function App() {
     setPdfFilename('');
     setCurrentPromptStock(prompt);
 
-    addLog('INFO', 'RICE 프롬프트 수신 및 요구조건 분석 시작', 'info');
+    addLog('INFO', '요청 수신 및 5대 축(KRX·DART·구글드라이브) 파이프라인 가동 시작', 'info');
+    if (serverState === 'warming') {
+      addLog('INFO', '클라우드 백엔드 엔진 절전 해제(예열) 중입니다 — 첫 실행 시 15~30초가 소요될 수 있습니다.', 'market');
+    }
 
     let backendSuccess = false;
 
@@ -263,9 +307,10 @@ export default function App() {
                   setKpis(parsed.kpis || null);
                   setChartData(parsed.chart_data || null);
                   setPdfFilename(parsed.pdf_filename || '');
+                  setServerState('online');
                   backendSuccess = true;
                   // 분석 완료 시 자동 저장
-                  handleSaveReport(parsed.report, prompt);
+                  handleSaveReport(parsed.report, prompt, parsed.kpis || null);
                 }
               } catch (e) {
                 console.error('JSON 파싱 오류:', e, dataStr);
@@ -343,7 +388,8 @@ export default function App() {
       setKpis(data.kpis || null);
       setChartData(data.chart_data || null);
       setPdfFilename(data.pdf_filename || '');
-      handleSaveReport(data.report, `${data.symbol} (${data.ticker})`);
+      setServerState('online');
+      handleSaveReport(data.report, `${data.symbol} (${data.ticker})`, data.kpis || null);
     } else {
       let errMsg = `첨부 파일 팩트체크 실패 (상태 코드: ${res?.status || '연결불가'})`;
       try {
@@ -360,6 +406,7 @@ export default function App() {
     <div className="dashboard-container">
       <Header 
         status={isAnalyzing ? 'analyzing' : 'ready'} 
+        serverState={serverState}
         activeTab={activeTab}
         onTabChange={setActiveTab}
         reportCount={reportCount}

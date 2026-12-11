@@ -8,6 +8,7 @@ Step 2, Step 3 & 추가 모듈 1 데이터 수집 엔진:
 """
 
 import re
+import math
 import requests
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
@@ -194,12 +195,14 @@ def fetch_disclosures_and_governance(code: str, force_refresh: bool = False) -> 
     except Exception as e:
         print(f"[Disclosure Feed Error] {code}: {e}")
 
-    # 2. Naver integration API에서 컨센서스 목표주가 및 동종업계 피어 코드 추출
+    # 2. Naver integration API에서 컨센서스 목표주가, 업종코드(industryCode) 및 동종업계 후보군 추출
+    industry_code = ""
     try:
         n_url = f"https://m.stock.naver.com/api/stock/{code}/integration"
         nr = requests.get(n_url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"}, timeout=1.8)
         if nr.status_code == 200:
             nd = nr.json()
+            industry_code = str(nd.get("industryCode") or "").strip()
             c_info = nd.get("consensusInfo") or {}
             if isinstance(c_info, dict) and c_info.get("priceTargetMean"):
                 consensus_target = _parse_float(c_info.get("priceTargetMean"))
@@ -208,16 +211,40 @@ def fetch_disclosures_and_governance(code: str, force_refresh: bool = False) -> 
             for p in (nd.get("industryCompareInfo") or []):
                 p_code = str(p.get("itemCode", "")).strip()
                 p_name = str(p.get("stockName", "")).strip()
-                if p_code and p_code != code and len(peer_codes) < 4:
-                    peer_codes.append({"code": p_code, "name": p_name})
+                # industryCompareInfo의 marketValue는 백만원 단위 -> 억원 환산
+                mv_mil = _parse_float(p.get("marketValue"))
+                mcap_uk = round(mv_mil / 100.0, 1) if mv_mil else None
+                if p_code and p_code != code and not p_name.endswith("우") and not p_name.endswith("우B"):
+                    peer_codes.append({"code": p_code, "name": p_name, "mcap_uk": mcap_uk})
     except Exception:
         pass
 
-    # 직접 경쟁사 정밀 매핑이 존재하면 최우선 적용
+    # 수동 매핑이 없을 경우 업종 내 40개 상장사 풀을 추가 조회하여 초대형주 쏠림 없이 체급 매칭 준비
+    if code not in DIRECT_PEER_OVERRIDES and industry_code:
+        try:
+            ind_url = f"https://m.stock.naver.com/api/stocks/industry/{industry_code}?page=1&pageSize=40"
+            ir = requests.get(ind_url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"}, timeout=1.8)
+            if ir.status_code == 200:
+                seen_c = {x["code"] for x in peer_codes}
+                for st in (ir.json().get("stocks") or []):
+                    sc = str(st.get("itemCode", "")).strip()
+                    sn = str(st.get("stockName", "")).strip()
+                    if not sc or sc == code or sc in seen_c or sn.endswith("우") or sn.endswith("우B"):
+                        continue
+                    if st.get("tradableStatusCode") and st.get("tradableStatusCode") != "ok":
+                        continue
+                    raw_won = _parse_float(st.get("marketValueRaw"))
+                    mcap_uk = round(raw_won / 1e8, 1) if raw_won else _parse_float(st.get("marketValue"))
+                    peer_codes.append({"code": sc, "name": sn, "mcap_uk": mcap_uk})
+                    seen_c.add(sc)
+        except Exception:
+            pass
+
+    # 직접 경쟁사 정밀 매핑이 존재하면 최우선 적용, 없으면 전체 후보군 전달(fetch_sector_peers_comparison에서 시총 체급 정렬)
     if code in DIRECT_PEER_OVERRIDES:
         selected_peers = DIRECT_PEER_OVERRIDES[code][:2]
     else:
-        selected_peers = peer_codes[:2]
+        selected_peers = peer_codes[:35]
 
     # 3. 코리아 밸류업 & 오버행(CB/BW/유상증자) & 지배구조 & 수주계약 키워드 분류
     valueup_hits = [d for d in disclosures if any(k in d["title"] for k in ["기업가치제고", "기업가치 제고", "밸류업", "주주환원"])]
@@ -300,13 +327,28 @@ def fetch_sector_peers_comparison(
     """
     추가 모듈 1: 국내 상장 직접 경쟁사(피어 1~2개사) 최신 분기 실적·매출비중·수주·환율/원가 전략 비교 및 상대 강약점 요약
     """
-    cache_key = f"peers_cmp_v2_{code}"
+    cache_key = f"peers_cmp_v3_{code}"
     if not force_refresh:
         cached = cache_service.get("market", cache_key)
         if cached:
             return cached
 
-    cands = DIRECT_PEER_OVERRIDES.get(code) or peer_candidates or []
+    target_mcap_uk = _parse_float(target_market.get("market_cap")) or 0.0
+    if code in DIRECT_PEER_OVERRIDES:
+        cands = DIRECT_PEER_OVERRIDES[code]
+    else:
+        raw_cands = [p for p in (peer_candidates or []) if p.get("code") and p.get("code") != code]
+        if target_mcap_uk > 0 and raw_cands:
+            # 시가총액 로그 비율 거리(|ln(피어시총 / 대상시총)|) 기준 정렬하여 초대형주 착시 배제 및 동일 체급 최우선 매칭
+            def _mcap_dist(item: Dict[str, Any]) -> float:
+                pm = _parse_float(item.get("mcap_uk"))
+                if not pm or pm <= 0:
+                    return 9.9
+                return abs(math.log(pm / target_mcap_uk))
+
+            raw_cands = sorted(raw_cands, key=_mcap_dist)
+        cands = raw_cands
+
     codes_to_fetch = [p["code"] for p in cands[:2] if p.get("code") and p.get("code") != code]
     peers: List[Dict[str, Any]] = []
 

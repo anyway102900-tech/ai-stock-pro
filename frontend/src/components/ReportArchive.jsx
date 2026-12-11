@@ -27,18 +27,29 @@ function normalizeReport(r) {
 
   // 1. 종목명이 '종목분석'이거나 비어있거나 숫자코드인 경우 본문/파일명/krxStocks에서 복구
   if (!symbol || symbol === '종목분석' || symbol === '종목' || /^\d{6}$/.test(symbol)) {
-    // 1-1. content에서 대제목 매칭
+    // 1-1. content에서 대제목 매칭 (신형 # cospi 및 구형 포맷 모두 지원)
     if (content) {
-      const titleMatch = content.match(/📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]/);
-      if (titleMatch) {
-        const s = titleMatch[1].trim();
-        const t = titleMatch[2] ? titleMatch[2].trim() : '';
-        if (/^\d{6}$/.test(s) && CODE_TO_NAME[s]) {
-          symbol = CODE_TO_NAME[s];
-          ticker = s;
-        } else if (s !== '종목분석' && s !== '종목') {
-          symbol = s;
-          if (t) ticker = t;
+      const cospiTitle = content.match(/#\s*📋\s*([가-힣A-Za-z0-9&.\-_]+)\s*\(\s*([0-9A-Za-z]{6})\s*(?:,\s*(?:KOSPI|KOSDAQ))?\s*\)/);
+      if (cospiTitle) {
+        symbol = cospiTitle[1].trim();
+        ticker = cospiTitle[2].trim();
+      } else {
+        const cmpTitle = content.match(/#\s*📋\s*\[복수 종목 정밀 비교\]\s*([^\n|]+)/);
+        if (cmpTitle) {
+          symbol = cmpTitle[1].trim().slice(0, 28);
+        } else {
+          const titleMatch = content.match(/📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]/);
+          if (titleMatch) {
+            const s = titleMatch[1].trim();
+            const t = titleMatch[2] ? titleMatch[2].trim() : '';
+            if (/^\d{6}$/.test(s) && CODE_TO_NAME[s]) {
+              symbol = CODE_TO_NAME[s];
+              ticker = s;
+            } else if (s !== '종목분석' && s !== '종목') {
+              symbol = s;
+              if (t) ticker = t;
+            }
+          }
         }
       }
     }
@@ -75,20 +86,40 @@ function normalizeReport(r) {
     ticker = krxStocks[symbol];
   }
 
-  // 3. 지표 보정 (현재가, PER, PBR)
+  // 3. 지표 및 투자의견 보정 (현재가, PER, PBR, verdict)
   let price = r.price || 'N/A';
   let per = r.per || 'N/A';
   let pbr = r.pbr || 'N/A';
+  let verdict = r.verdict || '분석완료';
 
-  if (content && (price === 'N/A' || per === 'N/A' || pbr === 'N/A')) {
-    const priceTableMatch = content.match(/\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)/);
-    if (priceTableMatch && price === 'N/A') {
-      price = priceTableMatch[1].endsWith('원') ? priceTableMatch[1] : `${priceTableMatch[1]}원`;
+  if (content) {
+    if (!verdict || verdict === '분석완료') {
+      const vMatch = content.match(/\*\*\[(강력매수|매수|분할접근|중립·관망|매도·주의)\]\*\*/);
+      if (vMatch) verdict = vMatch[1];
     }
-    const perPbrMatch = content.match(/\|\s*\*\*PER\s*\/\s*PBR\*\*\s*\|\s*([0-9.]+배?)\s*\/\s*([0-9.]+배?)/);
-    if (perPbrMatch) {
-      if (per === 'N/A') per = perPbrMatch[1].includes('배') ? perPbrMatch[1] : `${perPbrMatch[1]}배`;
-      if (pbr === 'N/A') pbr = perPbrMatch[2].includes('배') ? perPbrMatch[2] : `${perPbrMatch[2]}배`;
+    if (price === 'N/A') {
+      const cospiPrice = content.match(/\|\s*\*\*현재가\s*\/\s*시가총액\*\*\s*\|\s*\*\*￦([0-9,]+)\*\*/);
+      if (cospiPrice) {
+        price = `￦${cospiPrice[1]}`;
+      } else {
+        const priceTableMatch = content.match(/\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)/);
+        if (priceTableMatch) {
+          price = priceTableMatch[1].endsWith('원') ? priceTableMatch[1] : `${priceTableMatch[1]}원`;
+        }
+      }
+    }
+    if (per === 'N/A' || pbr === 'N/A') {
+      const cospiMult = content.match(/\|\s*\*\*PER(?:\([^)]+\))?\s*\/\s*PBR(?:\([^)]+\))?\*\*\s*\|\s*\*\*([0-9.]+배|적자\(산출 불가\))[^|]*?\*\*\s*\/\s*\*\*([0-9.]+배)\*\*/);
+      if (cospiMult) {
+        if (per === 'N/A') per = cospiMult[1].includes('적자') ? '적자' : cospiMult[1];
+        if (pbr === 'N/A') pbr = cospiMult[2];
+      } else {
+        const perPbrMatch = content.match(/\|\s*\*\*PER\s*\/\s*PBR\*\*\s*\|\s*([0-9.]+배?)\s*\/\s*([0-9.]+배?)/);
+        if (perPbrMatch) {
+          if (per === 'N/A') per = perPbrMatch[1].includes('배') ? perPbrMatch[1] : `${perPbrMatch[1]}배`;
+          if (pbr === 'N/A') pbr = perPbrMatch[2].includes('배') ? perPbrMatch[2] : `${perPbrMatch[2]}배`;
+        }
+      }
     }
   }
 
@@ -96,6 +127,7 @@ function normalizeReport(r) {
     ...r,
     symbol: symbol || '종목분석',
     ticker,
+    verdict,
     price,
     per,
     pbr
@@ -216,27 +248,56 @@ export default function ReportArchive({ apiBaseUrl = '' }) {
     setReports((prev) => prev.filter((r) => r.filename !== filename));
   };
 
-  // .md 다운로드
-  const handleDownload = (e, reportMeta) => {
+  // .md 다운로드 (서버 슬립·초기화 후에도 404가 발생하지 않도록 로컬 원문 Blob 다운로드 최우선)
+  const triggerBlobDownload = (text, fname) => {
+    const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fname.endsWith('.md') ? fname : `${fname}.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownload = async (e, reportMeta) => {
     e.stopPropagation();
+    const safeName = reportMeta.filename || `${reportMeta.symbol || '종목분석'}_리포트.md`;
+    if (reportMeta.content) {
+      triggerBlobDownload(reportMeta.content, safeName);
+      return;
+    }
     if (reportMeta.filename) {
+      try {
+        const res = await fetch(`${apiBaseUrl}/api/reports/${encodeURIComponent(reportMeta.filename)}`);
+        if (res.ok) {
+          const detail = await res.json();
+          if (detail?.content) {
+            triggerBlobDownload(detail.content, safeName);
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn('원격 리포트 다운로드 조회 실패:', err);
+      }
       window.open(`${apiBaseUrl}/api/reports/${encodeURIComponent(reportMeta.filename)}/download`, '_blank');
     }
   };
 
-  // 등급 뱃지
+  // 등급 뱃지 (신형 5단계 및 구형 호환)
   const getVerdictBadge = (verdict) => {
     if (!verdict) return <span className="badge-verdict badge-neutral">분석완료</span>;
-    if (verdict.includes('적극') || verdict.includes('Strong')) {
-      return <span className="badge-verdict badge-strong-buy">🟢 적극 매수</span>;
+    if (verdict.includes('강력') || verdict.includes('적극') || verdict === '매수' || verdict.includes('Strong')) {
+      return <span className="badge-verdict badge-strong-buy">🟢 {verdict}</span>;
     }
     if (verdict.includes('분할') || verdict.includes('Buy')) {
-      return <span className="badge-verdict badge-buy">🔵 분할 매수</span>;
+      return <span className="badge-verdict badge-buy">🔵 {verdict}</span>;
     }
-    if (verdict.includes('주의') || verdict.includes('부적합') || verdict.includes('Unsuitable')) {
-      return <span className="badge-verdict badge-unsuitable">🔴 투자주의</span>;
+    if (verdict.includes('매도') || verdict.includes('주의') || verdict.includes('부적합') || verdict.includes('Unsuitable')) {
+      return <span className="badge-verdict badge-unsuitable">🔴 {verdict}</span>;
     }
-    return <span className="badge-verdict badge-neutral">🟡 중립·관망</span>;
+    return <span className="badge-verdict badge-neutral">🟡 {verdict === '분석완료' ? '중립·관망' : verdict}</span>;
   };
 
   // 검색 및 필터링
@@ -246,11 +307,12 @@ export default function ReportArchive({ apiBaseUrl = '' }) {
     
     if (!symbolMatch) return false;
 
+    const v = r.verdict || '';
     if (selectedVerdict === 'ALL') return true;
-    if (selectedVerdict === 'STRONG_BUY') return (r.verdict || '').includes('적극');
-    if (selectedVerdict === 'BUY') return (r.verdict || '').includes('분할');
-    if (selectedVerdict === 'NEUTRAL') return (r.verdict || '').includes('중립');
-    if (selectedVerdict === 'UNSUITABLE') return (r.verdict || '').includes('주의') || (r.verdict || '').includes('부적합');
+    if (selectedVerdict === 'STRONG_BUY') return v.includes('강력') || v.includes('적극') || v === '매수';
+    if (selectedVerdict === 'BUY') return v.includes('분할');
+    if (selectedVerdict === 'NEUTRAL') return v.includes('중립');
+    if (selectedVerdict === 'UNSUITABLE') return v.includes('매도') || v.includes('주의') || v.includes('부적합');
     return true;
   });
 

@@ -364,6 +364,7 @@ body {
 .log-tag.market { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
 .log-tag.news { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
 .log-tag.guard { background: rgba(244, 63, 94, 0.2); color: #fb7185; }
+.log-tag.gdrive { background: rgba(16, 185, 129, 0.24); color: #34d399; }
 .log-tag.success { background: rgba(0, 242, 254, 0.2); color: #00f2fe; }
 
 .log-message {
@@ -1386,7 +1387,8 @@ body {
     border-collapse: collapse !important;
     width: 100% !important;
     margin: 8px 0 !important;
-    font-size: 8.8pt !important;
+    font-size: 7.8pt !important;
+    word-break: keep-all !important;
   }
 
   tr {
@@ -1402,7 +1404,7 @@ body {
     border: 1px solid #cbd5e1 !important;
     color: #111827 !important;
     background: #ffffff !important;
-    padding: 6px 8px !important;
+    padding: 4.5px 6px !important;
   }
 
   th {

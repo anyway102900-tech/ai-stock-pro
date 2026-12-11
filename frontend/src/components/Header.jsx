@@ -1,7 +1,17 @@
 import React from 'react';
 import { ShieldCheck, Cpu, Database, BarChart3, FolderArchive } from 'lucide-react';
 
-export default function Header({ status = 'ready', activeTab = 'analyze', onTabChange, reportCount = 0 }) {
+export default function Header({ status = 'ready', serverState = 'online', activeTab = 'analyze', onTabChange, reportCount = 0 }) {
+  const statusDotColor =
+    status === 'analyzing' ? '#f59e0b' : (serverState === 'warming' ? '#eab308' : '#10b981');
+  const statusText =
+    status === 'analyzing'
+      ? '5대 축 실시간 검증 중'
+      : serverState === 'warming'
+      ? '클라우드 엔진 예열 중...'
+      : serverState === 'local'
+      ? '로컬 엔진 연결 완료'
+      : '시스템 준비 완료';
   return (
     <header className="dashboard-header">
       <div className="header-top-row">
@@ -28,8 +38,8 @@ export default function Header({ status = 'ready', activeTab = 'analyze', onTabC
             <span>LLM: <strong>Gemini 2.5 Flash</strong></span>
           </div>
           <div className="status-chip">
-            <span className="pulse-dot" style={{ backgroundColor: status === 'analyzing' ? '#f59e0b' : '#10b981' }}></span>
-            <span>{status === 'analyzing' ? '에이전트 탐색 중' : '시스템 준비 완료'}</span>
+            <span className="pulse-dot" style={{ backgroundColor: statusDotColor }}></span>
+            <span>{statusText}</span>
           </div>
         </div>
       </div>

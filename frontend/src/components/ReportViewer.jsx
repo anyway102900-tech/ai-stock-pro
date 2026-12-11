@@ -15,49 +15,67 @@ import {
 
 function FinancialTrendSvgChart({ data = [] }) {
   if (!data || data.length < 2) return null;
-  const maxVal = Math.max(...data.map((d) => Math.max(d.revenue || 0, d.op_income || 0)), 10);
-  const maxOpm = Math.max(...data.map((d) => Math.abs(d.op_margin || 0)), 10);
+  const maxPos = Math.max(...data.map((d) => Math.max(d.revenue || 0, d.op_income || 0)), 10);
+  const minNeg = Math.min(...data.map((d) => Math.min(d.op_income || 0, 0)), 0);
+  const hasNeg = minNeg < 0;
+
+  const opmVals = data.map((d) => d.op_margin || 0);
+  const maxOpm = Math.max(...opmVals, 10);
+  const minOpm = Math.min(...opmVals, 0);
+  const opmSpan = Math.max(maxOpm - minOpm, 12) * 1.25;
+
   const w = 640;
-  const h = 210;
+  const h = hasNeg ? 232 : 210;
   const padL = 52;
   const padR = 46;
-  const padT = 26;
+  const padT = 28;
   const padB = 38;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
   const stepX = plotW / data.length;
 
+  const totalRange = (maxPos * 1.15) + (hasNeg ? Math.abs(minNeg) * 1.35 : 0);
+  const zeroY = hasNeg
+    ? padT + ((maxPos * 1.15) / totalRange) * plotH
+    : padT + plotH;
+
+  const mapOpmY = (opm) => {
+    const ratio = Math.max(0, Math.min(((opm || 0) - minOpm) / opmSpan, 1));
+    return padT + plotH - ratio * plotH;
+  };
+
   const opmPoints = data.map((d, idx) => {
     const cx = padL + stepX * idx + stepX / 2;
-    const ratio = Math.max(0, Math.min((d.op_margin || 0) / (maxOpm * 1.25), 1));
-    const cy = padT + plotH - ratio * plotH;
-    return `${cx},${cy}`;
+    return `${cx},${mapOpmY(d.op_margin)}`;
   }).join(' ');
 
   return (
     <div className="report-svg-card">
-      <div className="report-svg-title">그림 1. 연결 매출액·영업이익(억 원) 및 영업이익률(%) 추이</div>
+      <div className="report-svg-title">그림 1. 연결 매출액·영업손익(억 원) 및 영업이익률(%) 추이</div>
       <svg viewBox={`0 0 ${w} ${h}`} className="report-svg-canvas">
-        <line x1={padL} y1={padT + plotH} x2={w - padR} y2={padT + plotH} stroke="#64748b" strokeWidth="1" />
+        <line x1={padL} y1={zeroY} x2={w - padR} y2={zeroY} stroke="#64748b" strokeWidth="1" strokeDasharray={hasNeg ? '3,2' : undefined} />
         {data.map((d, idx) => {
           const cx = padL + stepX * idx + stepX / 2;
           const barW = Math.min(28, stepX * 0.28);
-          const revH = Math.max(2, ((d.revenue || 0) / (maxVal * 1.15)) * plotH);
-          const opH = Math.max(2, (Math.max(d.op_income || 0, 0) / (maxVal * 1.15)) * plotH);
-          const ratio = Math.max(0, Math.min((d.op_margin || 0) / (maxOpm * 1.25), 1));
-          const opmY = padT + plotH - ratio * plotH;
+          const revH = Math.max(2, ((d.revenue || 0) / totalRange) * plotH);
+          const opVal = d.op_income || 0;
+          const isLoss = opVal < 0;
+          const opH = Math.max(2, (Math.abs(opVal) / totalRange) * plotH);
+          const opY = isLoss ? zeroY : zeroY - opH;
+          const opLabelY = isLoss ? Math.min(padT + plotH - 2, zeroY + opH + 11) : Math.max(12, opY - 5);
+          const opmY = mapOpmY(d.op_margin);
           return (
             <g key={d.period + idx}>
-              <rect x={cx - barW - 2} y={padT + plotH - revH} width={barW} height={revH} rx="3" fill="#1e3a8a" />
-              <rect x={cx + 2} y={padT + plotH - opH} width={barW} height={opH} rx="3" fill="#3b82f6" />
-              <text x={cx - barW / 2 - 2} y={padT + plotH - revH - 5} textAnchor="middle" fontSize="9.5" fill="#94a3b8">
+              <rect x={cx - barW - 2} y={zeroY - revH} width={barW} height={revH} rx="3" fill="#1e3a8a" />
+              <rect x={cx + 2} y={opY} width={barW} height={opH} rx="3" fill={isLoss ? '#ef4444' : '#3b82f6'} />
+              <text x={cx - barW / 2 - 2} y={Math.max(11, zeroY - revH - 5)} textAnchor="middle" fontSize="9.2" fill="#94a3b8">
                 {Math.round(d.revenue).toLocaleString()}
               </text>
-              <text x={cx + barW / 2 + 2} y={padT + plotH - opH - 5} textAnchor="middle" fontSize="9.5" fill="#60a5fa">
-                {Math.round(d.op_income).toLocaleString()}
+              <text x={cx + barW / 2 + 2} y={opLabelY} textAnchor="middle" fontSize="9.2" fontWeight={isLoss ? '700' : '500'} fill={isLoss ? '#f87171' : '#60a5fa'}>
+                {Math.round(opVal).toLocaleString()}
               </text>
               <circle cx={cx} cy={opmY} r="3.5" fill="#f97316" />
-              <text x={cx} y={Math.max(12, opmY - 7)} textAnchor="middle" fontSize="9.5" fontWeight="700" fill="#fb923c">
+              <text x={cx} y={Math.max(12, opmY - 7)} textAnchor="middle" fontSize="9.2" fontWeight="700" fill="#fb923c">
                 {d.op_margin}%
               </text>
               <text x={cx} y={padT + plotH + 16} textAnchor="middle" fontSize="10" fontWeight="600" fill="#cbd5e1" className="svg-axis-label">
@@ -70,7 +88,8 @@ function FinancialTrendSvgChart({ data = [] }) {
       </svg>
       <div className="report-svg-legend">
         <span><i style={{ background: '#1e3a8a' }} /> 매출액(억원)</span>
-        <span><i style={{ background: '#3b82f6' }} /> 영업이익(억원)</span>
+        <span><i style={{ background: '#3b82f6' }} /> 영업흑자(억원)</span>
+        {hasNeg && <span><i style={{ background: '#ef4444' }} /> 영업손실(억원)</span>}
         <span><i style={{ background: '#f97316' }} /> 영업이익률(%)</span>
       </div>
     </div>

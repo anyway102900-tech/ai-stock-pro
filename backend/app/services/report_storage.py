@@ -14,14 +14,19 @@ except Exception:
     REVERSE_TICKERS = {}
 
 def parse_report_verdict(content: str) -> str:
-    if "적극 매수" in content or "Strong Buy" in content:
-        return "적극매수"
-    elif "분할 매수" in content or "Buy" in content:
-        return "분할매수"
-    elif "투자 부적합" in content or "Unsuitable" in content:
-        return "투자주의"
-    elif "중립" in content or "Neutral" in content:
-        return "중립"
+    m_cospi = re.search(r"\*\*\[(강력매수|매수|분할접근|중립·관망|매도·주의)\]\*\*", content)
+    if m_cospi:
+        return m_cospi.group(1)
+    if "강력매수" in content or "적극 매수" in content or "Strong Buy" in content:
+        return "강력매수"
+    elif "분할접근" in content or "분할 매수" in content:
+        return "분할접근"
+    elif "매도·주의" in content or "투자 부적합" in content or "Unsuitable" in content:
+        return "매도·주의"
+    elif "중립·관망" in content or "중립" in content or "Neutral" in content:
+        return "중립·관망"
+    elif "[매수]" in content or "Buy" in content:
+        return "매수"
     return "분석완료"
 
 def extract_metadata_from_content(content: str) -> Dict[str, Any]:
@@ -48,17 +53,27 @@ def extract_metadata_from_content(content: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 2. 리포트 대제목에서 종목명/코드 정밀 추출: 📋 [SAMG엔터 (419530)] or 📋 [419530]
-    title_match = re.search(r"📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]", content)
-    if title_match:
-        sym = title_match.group(1).strip()
-        tick = title_match.group(2).strip() if title_match.group(2) else ""
-        if sym.isdigit() and sym in REVERSE_TICKERS:
-            tick = sym
-            sym = REVERSE_TICKERS[sym]
-        meta["symbol"] = sym
-        if tick:
-            meta["ticker"] = tick
+    # 2. 리포트 대제목에서 종목명/코드 정밀 추출:
+    # 신형(# cospi): # 📋 일진파워(094820, KOSDAQ) | ... 또는 구형: # 📋 [SAMG엔터 (419530)]
+    cospi_title = re.search(r"#\s*📋\s*([가-힣A-Za-z0-9&\.\-_]+)\s*\(\s*([0-9A-Za-z]{6})\s*(?:,\s*(?:KOSPI|KOSDAQ))?\s*\)", content)
+    if cospi_title:
+        meta["symbol"] = cospi_title.group(1).strip()
+        meta["ticker"] = cospi_title.group(2).strip()
+    else:
+        cmp_title = re.search(r"#\s*📋\s*\[복수 종목 정밀 비교\]\s*([^\n|]+)", content)
+        if cmp_title:
+            meta["symbol"] = cmp_title.group(1).strip()[:28]
+        else:
+            title_match = re.search(r"📋\s*\[\s*([^(\]\s\n]+)(?:\s*\(([^)]+)\))?\s*\]", content)
+            if title_match:
+                sym = title_match.group(1).strip()
+                tick = title_match.group(2).strip() if title_match.group(2) else ""
+                if sym.isdigit() and sym in REVERSE_TICKERS:
+                    tick = sym
+                    sym = REVERSE_TICKERS[sym]
+                meta["symbol"] = sym
+                if tick:
+                    meta["ticker"] = tick
 
     # 3. 본문 텍스트 내 종목명 필드 탐색 폴백
     if meta["symbol"] in ["종목", "종목분석"] or meta["symbol"].isdigit():
@@ -73,31 +88,47 @@ def extract_metadata_from_content(content: str) -> Dict[str, Any]:
                 if symbol_match.group(2):
                     meta["ticker"] = symbol_match.group(2).strip()
 
-    # 4. 가격 추출
-    price_match = re.search(r"\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)", content)
-    if not price_match:
-        price_match = re.search(r"(?:현재가|실시간\s*체결가)[^0-9\n]*([0-9,]+원)", content)
-    if price_match:
-        p_val = price_match.group(1).strip()
-        meta["price"] = p_val if p_val.endswith("원") else f"{p_val}원"
-
-    # 5. PER / PBR 추출
-    per_pbr_match = re.search(r"\|\s*\*\*PER\s*/\s*PBR\*\*\s*\|\s*([0-9.]+배?)\s*/\s*([0-9.]+배?)", content)
-    if per_pbr_match:
-        p_per = per_pbr_match.group(1).strip()
-        p_pbr = per_pbr_match.group(2).strip()
-        meta["per"] = p_per if "배" in p_per else f"{p_per}배"
-        meta["pbr"] = p_pbr if "배" in p_pbr else f"{p_pbr}배"
+    # 4. 가격 추출 (신형 ￦ 표기 및 구형 원 표기 모두 호환)
+    cospi_p = re.search(r"\|\s*\*\*현재가\s*/\s*시가총액\*\*\s*\|\s*\*\*￦([0-9,]+)\*\*", content)
+    if cospi_p:
+        meta["price"] = f"￦{cospi_p.group(1)}"
     else:
-        per_match = re.search(r"PER[^0-9\n]*([0-9.]+배)", content)
-        if per_match:
-            meta["per"] = per_match.group(1)
-        pbr_match = re.search(r"PBR[^0-9\n]*([0-9.]+배)", content)
-        if pbr_match:
-            meta["pbr"] = pbr_match.group(1)
+        price_match = re.search(r"\|\s*\*\*현재가\*\*\s*\|\s*([0-9,]+원?)", content)
+        if not price_match:
+            price_match = re.search(r"(?:현재가|실시간\s*체결가)[^0-9￦\n]*(?:￦\s*([0-9,]+)|([0-9,]+원))", content)
+        if price_match:
+            g1 = price_match.group(1)
+            g2 = price_match.group(2) if price_match.lastindex and price_match.lastindex >= 2 else None
+            if g1:
+                meta["price"] = g1 if g1.endswith("원") else f"￦{g1}"
+            elif g2:
+                meta["price"] = g2
+
+    # 5. PER / PBR 추출 (신형 PER(주가수익비율) / PBR(주가순자산비율) 및 적자 표기 호환)
+    cospi_mult = re.search(
+        r"\|\s*\*\*PER(?:\([^)]+\))?\s*/\s*PBR(?:\([^)]+\))?\*\*\s*\|\s*\*\*([0-9.]+배|적자\(산출 불가\))[^|]*?\*\*\s*/\s*\*\*([0-9.]+배)\*\*",
+        content
+    )
+    if cospi_mult:
+        meta["per"] = "적자" if "적자" in cospi_mult.group(1) else cospi_mult.group(1)
+        meta["pbr"] = cospi_mult.group(2)
+    else:
+        per_pbr_match = re.search(r"\|\s*\*\*PER\s*/\s*PBR\*\*\s*\|\s*([0-9.]+배?)\s*/\s*([0-9.]+배?)", content)
+        if per_pbr_match:
+            p_per = per_pbr_match.group(1).strip()
+            p_pbr = per_pbr_match.group(2).strip()
+            meta["per"] = p_per if "배" in p_per else f"{p_per}배"
+            meta["pbr"] = p_pbr if "배" in p_pbr else f"{p_pbr}배"
+        else:
+            per_match = re.search(r"PER(?:\([^)]+\))?[^0-9\n]{0,15}([0-9.]+배)", content)
+            if per_match:
+                meta["per"] = per_match.group(1)
+            pbr_match = re.search(r"PBR(?:\([^)]+\))?[^0-9\n]{0,15}([0-9.]+배)", content)
+            if pbr_match:
+                meta["pbr"] = pbr_match.group(1)
 
     # 6. 날짜 추출
-    date_match = re.search(r"분석\s*기준일자\*\*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})", content)
+    date_match = re.search(r"(?:기준\s*시점|분석\s*기준일자)[:\s*]*([0-9]{4}-[0-9]{2}-[0-9]{2}(?:\s+[0-9]{2}:[0-9]{2})?)", content)
     if date_match:
         meta["created_at"] = date_match.group(1)
 

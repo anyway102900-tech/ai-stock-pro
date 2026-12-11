@@ -164,9 +164,37 @@ async def _collect_5_axes_single(
         force_refresh,
     )
 
-    # 앵커 정합성 검증 및 다중 모델 밸류에이션(5년 FCF DCF + Fallback) 산출
+    # 중대 회계·사법·상장적격성·매매정지 리스크 감지 (별점/안전마진 자동 페널티 연동)
+    severe_gov_kw = [
+        "허위 매출", "허위매출", "허위 계상", "허위계상", "분식회계", "증선위",
+        "횡령", "배임", "장기간매매정지", "매매거래정지", "상장적격성", "실질심사", "감사의견", "관리종목"
+    ]
+    severe_gov_flag = False
+    severe_gov_reason = ""
+    for d_it in (disc_gov.get("recent_disclosures") or []):
+        t_str = d_it.get("title", "")
+        if any(k in t_str for k in severe_gov_kw):
+            severe_gov_flag = True
+            severe_gov_reason = t_str[:55]
+            break
+    if not severe_gov_flag:
+        for n_it in (news_list or []):
+            t_str = n_it.get("title", "")
+            if any(k in t_str for k in severe_gov_kw):
+                severe_gov_flag = True
+                severe_gov_reason = t_str[:55]
+                break
+
+    # 앵커 정합성 검증 및 다중 모델 밸류에이션(5년 FCF DCF + Fallback + 거버넌스 페널티) 산출
     anchors = validate_anchors(market_data, fin_data, disc_gov.get("consensus_target"))
-    val_res = compute_multi_model_valuation(market_data, fin_data, peer_stats=peer_cmp, custom_params=custom_params)
+    val_res = compute_multi_model_valuation(
+        market_data,
+        fin_data,
+        peer_stats=peer_cmp,
+        custom_params=custom_params,
+        severe_governance_flag=severe_gov_flag,
+        severe_governance_reason=severe_gov_reason,
+    )
     beginner_blocks = build_beginner_explanations(market_data, fin_data, val_res, peer_stats=peer_cmp)
 
     # 구글 드라이브 모니터링에서 부정적/소송/우발부채 이슈 발견 시 펀더멘털 손절 체크포인트에 교차 반영

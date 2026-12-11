@@ -289,6 +289,8 @@ def compute_multi_model_valuation(
     fin_data: Dict[str, Any],
     peer_stats: Optional[Dict[str, Any]] = None,
     custom_params: Optional[Dict[str, float]] = None,
+    severe_governance_flag: bool = False,
+    severe_governance_reason: str = "",
 ) -> Dict[str, Any]:
     """
     Step 4 & Step 5 핵심 엔진:
@@ -336,11 +338,12 @@ def compute_multi_model_valuation(
     ]
     avg_3y_per = round(sum(hist_pers) / len(hist_pers), 2) if hist_pers else None
 
-    # 기본 가정값 및 사용자 오버라이드 적용
-    default_ke = arch["ke"] + (0.5 if debt_ratio > 130.0 else 0.0)
+    # 기본 가정값 및 사용자 오버라이드 적용 (+ 중대 회계·사법·매매정지 리스크 감지 시 안전마진 +10%p 자동 가산)
+    default_ke = arch["ke"] + (0.5 if debt_ratio > 130.0 else 0.0) + (1.0 if severe_governance_flag else 0.0)
     ke_base = round(float(custom["discount_pct"]), 2) if "discount_pct" in custom else default_ke
     g_base = round(float(custom["terminal_g_pct"]), 2) if "terminal_g_pct" in custom else arch["g"]
-    mos_rate = round(float(custom["mos_pct"]) / 100.0, 4) if "mos_pct" in custom else arch["mos_rate"]
+    base_mos_with_gov = min(arch["mos_rate"] + (0.10 if severe_governance_flag else 0.0), 0.50)
+    mos_rate = round(float(custom["mos_pct"]) / 100.0, 4) if "mos_pct" in custom else base_mos_with_gov
     mos_rate = min(max(mos_rate, 0.05), 0.60)
 
     raw_g5 = (rev_cagr * 0.6 + op_cagr * 0.4) if (rev_cagr > 0 and op_cagr > 0) else max(rev_cagr, 4.5)
@@ -528,12 +531,26 @@ def compute_multi_model_valuation(
     gap_pct = round(((weighted_fair_int - cur_p) / cur_p) * 100.0, 1) if cur_p > 0 else 0.0
     mos_gap_pct = round(((mos_buy_price - cur_p) / cur_p) * 100.0, 1) if cur_p > 0 else 0.0
 
-    # 안전마진 3단계 엄격 판정
+    # 안전마진 3단계 엄격 판정 (+ 중대 거버넌스·회계·매매정지 리스크 감지 시 별점 상한 및 보수 판정 강제 동기화)
     if arch["code"] == "DEFICIT_TURNAROUND":
         mos_stage = "관망 또는 보수적 접근 (적자 지속 및 희석 리스크 점검 우선)"
         final_opinion = "중립·관망" if cur_p <= weighted_fair_int else "매도·주의"
         star_rating = "⭐⭐☆☆☆ (2.0 / 5.0)"
         risk_level = "상"
+    elif severe_governance_flag:
+        risk_level = "상"
+        if cur_p <= mos_buy_price:
+            mos_stage = f"🟠 보수적 분할접근 또는 관망 (강화 안전마진 {int(round(mos_rate*100))}% 이하이나 중대 거버넌스 리스크 해소 확인 우선)"
+            final_opinion = "분할접근"
+            star_rating = "⭐⭐⭐☆☆ (2.8 / 5.0)"
+        elif cur_p <= weighted_fair_int * 1.10:
+            mos_stage = f"🟠 중립·관망 (중대 회계·거버넌스 리스크 반영 강화 안전마진 {int(round(mos_rate*100))}% 미달)"
+            final_opinion = "중립·관망"
+            star_rating = "⭐⭐☆☆☆ (2.5 / 5.0)"
+        else:
+            mos_stage = "🔴 매도·주의 (중대 거버넌스 리스크 상존 및 내재가치 상회)"
+            final_opinion = "매도·주의"
+            star_rating = "⭐⭐☆☆☆ (2.0 / 5.0)"
     elif cur_p <= mos_buy_price:
         mos_stage = f"🟢 매수 적기 (현재가가 안전마진 적용가 이하로 목표 안전마진 {int(round(mos_rate*100))}% 확보)"
         final_opinion = "강력매수" if gap_pct >= 40.0 and not is_q_shock else "매수"
@@ -668,6 +685,10 @@ def compute_multi_model_valuation(
             "주주가치를 훼손하는 대규모 유상증자·메자닌(CB/BW) 발행 또는 핵심 고객사 수주 취소 공시 발생 시",
         ]
 
+    if severe_governance_flag and severe_governance_reason:
+        fund_stops.insert(0, f"회계·사법·매매정지 리스크 후속 악화 또는 감사의견 비적정 발생 시 즉시 비중 축소 ({severe_governance_reason})")
+
+    gov_mos_note = f" + 중대 거버넌스 리스크({severe_governance_reason})로 안전마진 +10%p·할인율 +1%p 가산" if severe_governance_flag else ""
     custom_tag = " (사용자 지정 가정 반영)" if has_custom else ""
     cf_fact_str = (
         f"OCF {ocf_latest:.1f}억 / CAPEX {capex_latest:.1f}억 / FCF {fcf_latest:.1f}억"
@@ -678,9 +699,9 @@ def compute_multi_model_valuation(
     assumptions = [
         {"item": "분류된 기업 유형", "value": arch["label"], "basis": f"근거: {arch['adjustment_note']}"},
         {"item": "5년 성장률 · 영구성장률", "value": f"가정: 5년 연평균 {g5_base:.1f}% → 영구 {g_base:.1f}%{custom_tag}", "basis": f"근거: 최근 3개년 매출 CAGR({fin_data.get('revenue_cagr_3y', '비공시')}) 및 국내 명목 GDP 성장률 수렴 반영"},
-        {"item": "할인율 WACC(가중평균자본비용)/Ke", "value": f"가정: 연 {ke_base:.1f}%{custom_tag}", "basis": f"근거: 한국 증시 무위험수익률+ERP 및 {arch['label']} 변동성 프리미엄(Damodaran 기준)"},
+        {"item": "할인율 WACC(가중평균자본비용)/Ke", "value": f"가정: 연 {ke_base:.1f}%{custom_tag}", "basis": f"근거: 한국 증시 무위험수익률+ERP 및 {arch['label']} 변동성 프리미엄(Damodaran 기준){gov_mos_note}"},
         {"item": "현금흐름 · 발행주식수 기반", "value": f"{cf_fact_str} / {f'{shares_out:,}주' if shares_out else '비공시'}", "basis": f"근거: {'실측 양(+)의 FCF 확인으로 5년 DCF 직접 산출' if used_true_dcf else 'FCF 음수/비공시 또는 업종 특성으로 RIM(잔여이익모델) 공식 Fallback 적용'}"},
-        {"item": "모델별 가중치 · 안전마진", "value": f"가정: PER {int(round(final_weights['per']*100))}% / PBR {int(round(final_weights['pbr']*100))}% / {'DCF' if used_true_dcf else 'RIM'} {int(round(final_weights['dcf']*100))}% (안전마진 {int(round(mos_rate*100))}%{custom_tag})", "basis": redistribution_note or f"근거: {arch['label']} 표준 멀티플 가중치 및 차등 안전마진 배정"},
+        {"item": "모델별 가중치 · 안전마진", "value": f"가정: PER {int(round(final_weights['per']*100))}% / PBR {int(round(final_weights['pbr']*100))}% / {'DCF' if used_true_dcf else 'RIM'} {int(round(final_weights['dcf']*100))}% (안전마진 {int(round(mos_rate*100))}%{custom_tag})", "basis": redistribution_note or f"근거: {arch['label']} 표준 멀티플 가중치 및 차등 안전마진 배정{gov_mos_note}"},
     ]
 
     models_detail = [
