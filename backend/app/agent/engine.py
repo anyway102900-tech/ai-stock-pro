@@ -386,6 +386,7 @@ def render_single_stock_master_report(
     if anc.get("warnings"):
         anchor_warn_banner = "\n> ⚠️ **앵커 정합성 경고**: " + " / ".join(anc["warnings"]) + "\n"
 
+    div_disp_snap = m.get('dividend_yield') if m.get('dividend_yield') not in ('N/A', 'N/A%', None, '') else '무배당(비공시)'
     sec_snapshot = f"""## 1. 🏢 기업 개요 및 핵심 경쟁력
 - **사업 모델 및 시장 지위**: {overview_block} {fn_dart}
 - **맞춤 분석 프레임**: 본 종목은 **`{arch['label']}`** 유형으로 분류되어 `{arch['key_metrics_desc']}` 지표를 중심으로 분석했습니다 ({horizon}).
@@ -398,7 +399,7 @@ def render_single_stock_master_report(
 | **현재가 / 시가총액** | **￦{cur_p:,}** ({'+' if chg_pct > 0 else ''}{chg_pct}%) / **{m.get('market_cap_formatted', '비공시')}** {fn_krx} | {m.get('market_session_label', 'KRX 정규장 기준')} |
 | **52주 최고 / 최저 / MDD(최대낙폭)** | ￦{safe_fmt(m.get('high_52w'))} / ￦{safe_fmt(m.get('low_52w'))} (고저 낙폭 {anc['mdd_52w_pct']}) {fn_krx} | 고점 대비 **{anc['pos_from_52w_high']}** · 저점 대비 **{anc['rebound_from_52w_low']}** 반등 |
 | **PER(주가수익비율) / PBR(주가순자산비율)** | **{per_disp}** / **{pbr_raw}배** {fn_fng} | {per_eval_1line} · {pbr_eval_1line} |
-| **배당수익률 / EPS(주당순이익)** | **{m.get('dividend_yield', '비공시')}**{f' (연 ￦{dps_num:,})' if dps_num > 0 else ''} / **￦{safe_fmt(m.get('eps', '비공시'))}** {fn_dart} | 결산 배당성향 **{f.get('payout_ratio', '비공시')}** |
+| **배당수익률 / EPS(주당순이익)** | **{div_disp_snap}**{f' (연 ￦{dps_num:,})' if dps_num > 0 else ''} / **￦{safe_fmt(m.get('eps', '비공시'))}** {fn_dart} | 결산 배당성향 **{f.get('payout_ratio', '비공시')}** |
 | **최근 5거래일 수급 / 외인지분** | {inv.get('foreign_5d_str')} (외인) · {inv.get('inst_5d_str')} (기관) / 지분 **{m.get('foreign_rate', '비공시')}** {fn_krx} | {inv.get('verdict', '수급 중립')} |
 | **최근 핵심 전자공시** | {latest_disc_str} {fn_dart} | KOSCOM·DART 공식 공시 원문 기준 |
 | **구글 드라이브 사전 조회** | {gd_row_val} | {gd_row_eval} |
@@ -463,7 +464,7 @@ def render_single_stock_master_report(
 ### 🏛️ 코리아 밸류업(주주환원·TSR) 및 오버행·거버넌스 체크 {fn_dart}
 | 점검 항목 | 공식 공시 및 팩트 확인 결과 | 리스크·매력 판정 |
 | :--- | :--- | :--- |
-| **배당 정책 및 TSR(총주주수익률) 기반** | 결산 DPS **{f.get('dps_history', '비공시')}** / 배당성향 **{f.get('payout_ratio', '비공시')}** / 시가배당률 **{m.get('dividend_yield', '비공시')}** | {'고배당 주주환원 우량' if _parse_float(m.get('dividend_yield')) >= 3.5 else '배당 추이 확인'} |
+| **배당 정책 및 TSR(총주주수익률) 기반** | 결산 DPS **{f.get('dps_history', '비공시')}** / 배당성향 **{f.get('payout_ratio', '비공시')}** / 시가배당률 **{div_disp_snap}** | {'고배당 주주환원 우량' if _parse_float(m.get('dividend_yield')) >= 3.5 else '배당 추이 확인'} |
 | **자사주 매입·소각 / 밸류업 공시** | {disc.get('treasury_stock')} / {disc.get('valueup_plan')} | 주주환원 이행 점검 |
 | **오버행 (유상증자·CB/BW)** | {disc.get('overhang_risk')} | {'⚠️ 희석 주의' if '⚠️' in str(disc.get('overhang_risk')) else '희석 리스크 낮음'} |
 | **지배구조·소송·우발부채 이슈** | {gov_issue_str} | {'⚠️ 우발부채·소송 모니터링' if '⚠️' in gov_issue_str else '거버넌스 모니터링'} |
@@ -492,10 +493,14 @@ def render_single_stock_master_report(
     if gd.get("found") and gd.get("polarity") == "negative" and gd.get("key_points"):
         gd_cite = gd_fns[0][1] if gd_fns else ""
         swot_w.append(f"[드라이브 모니터링 이슈] {gd['key_points'][0][:120]} {gd_cite}".strip())
+    if gov_news:
+        swot_w.append(f"회계·거버넌스·제재 리스크 점검 ({gov_news[0].get('title', '')})")
     if is_q_shock and lq_yoy.get("quarter"):
         swot_w.append(f"{lq_yoy['quarter']} 영업이익 전년 동기 대비 {lq_yoy['op_yoy']} 감소로 단기 수익성 둔화 {fn_dart}")
     elif neg_news and len(swot_w) < 2:
         swot_w.append(f"단기 실적·업황 부담 ({neg_news[0].get('title', '')})")
+    if isinstance(fcf_v, (int, float)) and fcf_v < 0 and len(swot_w) < 2:
+        swot_w.append(f"최근 결산 기준 영업현금흐름({ocf_v}억)·잉여현금흐름(FCF {fcf_v}억) 음수 기록에 따른 현금창출력 확인 필요 {fn_fng}")
     if len(swot_w) < 2:
         if arch["is_holding"]:
             swot_w.append(f"지주회사 특성상 자회사 지분법손익 의존도 및 순자산가치 할인(PBR {pbr_raw}배) 상존 {fn_fng}")
@@ -1011,6 +1016,14 @@ async def run_agent_pipeline(prompt_text: str, force_refresh: bool = False) -> A
         return
 
     arch_info = val_res["archetype"]
+    clean_in_sym = re.sub(r"\([0-9A-Za-z]{6}\)", "", str(symbol)).strip()
+    if clean_in_sym and market_data.get("symbol") and clean_in_sym.upper() != str(market_data.get("symbol")).upper() and clean_in_sym != market_data.get("ticker"):
+        yield {
+            "type": "log",
+            "tag": "PARSER",
+            "message": f"유사 종목명 오탈자 자동 매칭: 입력 '{clean_in_sym}' → 공식 상장명 '{market_data.get('symbol')} ({market_data.get('ticker')})'",
+            "level": "info",
+        }
     yield {
         "type": "log",
         "tag": "GDRIVE",

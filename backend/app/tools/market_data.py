@@ -10,6 +10,7 @@ market_data.py - 한국거래소(KRX) 공식 개방 API & 네이버 증권 & 글
 
 import os
 import re
+import difflib
 import json
 import requests
 from bs4 import BeautifulSoup
@@ -202,6 +203,13 @@ def resolve_ticker(symbol_or_name: str) -> str:
                 return code
     except Exception:
         pass
+
+    # 1음절 오탈자 자동 보정 (예: '피넬릭스' -> '피델릭스' 032580)
+    if len(cleaned) >= 3:
+        krx_names = [k for k, v in KNOWN_TICKERS.items() if len(k) == len(cleaned) and len(str(v)) == 6 and any(c.isdigit() for c in str(v))]
+        close = difflib.get_close_matches(cleaned, krx_names, n=1, cutoff=0.74)
+        if close:
+            return str(KNOWN_TICKERS[close[0]])
 
     return cleaned
 

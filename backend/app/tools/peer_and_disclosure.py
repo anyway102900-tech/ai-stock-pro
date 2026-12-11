@@ -31,6 +31,8 @@ DIRECT_PEER_OVERRIDES: Dict[str, List[Dict[str, str]]] = {
     "214150": [{"code": "214450", "name": "파마리서치"}, {"code": "336570", "name": "원텍"}],             # 클래시스 -> 미용의료기기 피어
     "005930": [{"code": "000660", "name": "SK하이닉스"}, {"code": "042700", "name": "한미반도체"}],       # 삼성전자 -> 반도체 피어
     "000660": [{"code": "005930", "name": "삼성전자"}, {"code": "042700", "name": "한미반도체"}],         # SK하이닉스
+    "032580": [{"code": "080220", "name": "제주반도체"}, {"code": "102120", "name": "어보브반도체"}],     # 피델릭스 -> 모바일·IoT 저전력 메모리/팹리스 직접 경쟁 피어
+    "080220": [{"code": "032580", "name": "피델릭스"}, {"code": "102120", "name": "어보브반도체"}],       # 제주반도체
     "267260": [{"code": "298040", "name": "효성중공업"}, {"code": "010120", "name": "LS ELECTRIC"}],     # HD현대일렉트릭 -> 초고압 변압기 피어
 }
 
@@ -149,6 +151,21 @@ def fetch_disclosures_and_governance(code: str, force_refresh: bool = False) -> 
         if cached:
             return cached
 
+    if not (len(code) == 6 and code.isalnum() and any(c.isdigit() for c in code)):
+        return {
+            "recent_disclosures": [],
+            "valueup_plan": "비공시",
+            "treasury_stock": "비공시",
+            "dividend_notice": "비공시",
+            "overhang_risk": "비공시",
+            "governance_issue": "비공시",
+            "order_disclosure": "비공시",
+            "key_contract_or_earning": "",
+            "consensus_target": None,
+            "consensus_opinion": "비공시",
+            "peer_candidates": [],
+        }
+
     disclosures: List[Dict[str, str]] = []
     consensus_target: Optional[float] = None
     consensus_opinion: str = "비공시"
@@ -207,7 +224,7 @@ def fetch_disclosures_and_governance(code: str, force_refresh: bool = False) -> 
     treasury_hits = [d for d in disclosures if any(k in d["title"] for k in ["자기주식", "자사주", "소각", "신탁계약"])]
     div_hits = [d for d in disclosures if any(k in d["title"] for k in ["배당", "분배"])]
     overhang_hits = [d for d in disclosures if any(k in d["title"] for k in ["유상증자", "전환사채", "신주인수권부사채", "교환사채", "CB", "BW"])]
-    gov_hits = [d for d in disclosures if any(k in d["title"] for k in ["분할", "합병", "대표이사", "최대주주", "소송", "횡령", "배임"])]
+    gov_hits = [d for d in disclosures if any(k in d["title"] for k in ["분할", "합병", "대표이사", "최대주주", "소송", "횡령", "배임", "매매정지", "거래정지", "실질심사", "상장적격성", "과징금", "증선위", "검찰"])]
     order_hits = [d for d in disclosures if any(k in d["title"] for k in ["단일판매", "공급계약", "공사수주", "수주"])]
     supply_hits = [d for d in disclosures if any(k in d["title"] for k in ["단일판매", "공급계약", "수주", "잠정)실적", "영업(잠정)실적"])]
 

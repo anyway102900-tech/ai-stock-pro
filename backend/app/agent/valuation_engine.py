@@ -86,8 +86,8 @@ def classify_5_korean_archetypes(market_data: Dict[str, Any], fin_data: Dict[str
     div_yield = _to_float(market_data.get("dividend_yield"), 0.0) or 0.0
     pbr = _to_float(market_data.get("pb_ratio"), 1.0) or 1.0
 
-    # 1. 적자·바이오·턴어라운드형 최우선 감지
-    if roe < 0 or eps <= 0 or net_m < 0:
+    # 1. 적자·바이오·턴어라운드형 최우선 감지 (현재 TTM 기준 실제 순손실·음수 ROE 구간일 때만 적용)
+    if roe < 0 or eps <= 0:
         return {
             "code": "DEFICIT_TURNAROUND",
             "label": "적자·바이오·턴어라운드형",
@@ -362,6 +362,11 @@ def compute_multi_model_valuation(
     if mcap_uk > 0 and latest_rev_uk > 0:
         cur_psr = round(mcap_uk / latest_rev_uk, 2)
 
+    # 영구 지속가능 ROE 상한 (초호황·일회성 이익 급증에 따른 영구 RIM/PBR 과대추정 방지 — Gotcha '사이클 함정' 준수)
+    sust_roe_cap = 18.0 if arch["code"] == "CYCLICAL" else 22.0
+    sust_roe = min(roe, sust_roe_cap) if roe > 0 else roe
+    is_supercycle_spike = (arch["code"] == "CYCLICAL" and roe > 30.0 and (cur_per is not None and 0 < cur_per < 5.5))
+
     # ── 1) PER 모델 산출 ──
     per_price: Optional[float] = None
     target_per_used = 0.0
@@ -372,16 +377,20 @@ def compute_multi_model_valuation(
             adj_eps = eps * (0.92 if is_q_shock else 1.0)
             per_price = adj_eps * target_per_used
             per_basis = f"가정: 목표 PER {target_per_used:.1f}배 (근거: 국내 지주사 평균 멀티플 및 {'최근 분기 감익 8% 할인' if is_q_shock else 'TTM EPS 적용'})"
+        elif is_supercycle_spike:
+            target_per_used = round(min(max((cur_per or 3.5) * 1.15, 4.0), 5.5), 1)
+            per_price = eps * target_per_used
+            per_basis = f"가정: 피크아웃 보정 목표 PER {target_per_used:.1f}배 (근거: 단기 이익 급증 구간[현재 PER {cur_per}배·ROE {roe}%] 저PER 착시 방지 상한 적용)"
         else:
-            ref_candidates = [v for v in [avg_3y_per, peer_per, max(min(roe * 0.9, 16.0), 8.5)] if v and 4.0 <= v <= 25.0]
+            ref_candidates = [v for v in [avg_3y_per, peer_per, max(min(sust_roe * 0.9, 16.0), 8.5)] if v and 4.0 <= v <= 25.0]
             base_t_per = sum(ref_candidates) / len(ref_candidates) if ref_candidates else 11.0
             if is_q_shock:
                 base_t_per *= 0.88
             if arch["code"] == "CYCLICAL":
-                base_t_per = min(base_t_per, 12.0)
-            target_per_used = round(max(min(base_t_per, 18.0), 6.5), 1)
+                base_t_per = min(base_t_per, 11.0)
+            target_per_used = round(max(min(base_t_per, 18.0), 6.0), 1)
             per_price = eps * target_per_used
-            ref_note = f"3년 평균 PER {avg_3y_per}배" if avg_3y_per else f"ROE {roe}% 비례 적정치"
+            ref_note = f"3년 평균 PER {avg_3y_per}배" if avg_3y_per else f"ROE {sust_roe}% 비례 적정치"
             if peer_per:
                 ref_note += f"·피어 평균 {peer_per}배"
             if peg_val and arch["code"] == "HIGH_GROWTH":
@@ -407,13 +416,14 @@ def compute_multi_model_valuation(
                 pbr_price = raw_pbr_p
                 pbr_basis = f"가정: 보수적 목표 PBR {target_pbr_used:.2f}배 (근거: 적자 구간 순자산 보수 할인 적용)"
         elif roe > 0:
-            theo_pbr = roe / ke_base
+            theo_pbr = sust_roe / ke_base
+            roe_cap_note = f"(단기 고ROE {roe}% → 지속가능 상한 {sust_roe}% 보정)" if roe > sust_roe else ""
             if arch["is_holding"]:
                 target_pbr_used = round(min(max(theo_pbr * (1.0 - 0.25), 0.48), 0.75), 2)
-                pbr_basis = f"가정: 목표 PBR {target_pbr_used:.2f}배 (근거: 이론 PBR[ROE {roe}%÷요구수익률 {ke_base}%={theo_pbr:.2f}배]에 지주사 할인 반영)"
+                pbr_basis = f"가정: 목표 PBR {target_pbr_used:.2f}배 (근거: 이론 PBR[ROE {sust_roe}%÷요구수익률 {ke_base}%={theo_pbr:.2f}배]에 지주사 할인 반영)"
             else:
-                target_pbr_used = round(min(max(theo_pbr, 0.70), 3.0), 2)
-                pbr_basis = f"가정: 목표 PBR {target_pbr_used:.2f}배 (근거: ROE {roe}% ÷ 요구수익률 {ke_base}% 정합 공식)"
+                target_pbr_used = round(min(max(theo_pbr, 0.70), 2.60), 2)
+                pbr_basis = f"가정: 목표 PBR {target_pbr_used:.2f}배 (근거: 정상화 ROE {sust_roe}%{roe_cap_note} ÷ 요구수익률 {ke_base}% 정합 공식)"
             pbr_price = bps * target_pbr_used
 
     # ── 3) 5년 FCF 기반 정통 DCF 모델 + 공식 Fallback(RIM / RIM·DDM) ──
@@ -449,7 +459,7 @@ def compute_multi_model_valuation(
         raw_dcf_p = _calc_5y_dcf_per_share(base_fcf_uk, shares_out, g5_base, ke_base, g_base, excess_debt_uk)
         # 자본수익성(RIM) 대비 극단적 일회성 FCF 괴리 상한 보정
         if bps > 0:
-            ref_rim = _calc_rim_price(bps, roe, ke_base, g_base, holding_disc=0.0)
+            ref_rim = _calc_rim_price(bps, sust_roe, ke_base, g_base, holding_disc=0.0)
             if ref_rim > 0 and raw_dcf_p > ref_rim * 1.75:
                 raw_dcf_p = raw_dcf_p * 0.55 + ref_rim * 0.45
         dcf_price = raw_dcf_p
@@ -459,7 +469,7 @@ def compute_multi_model_valuation(
             f"(근거: DART/FnGuide 현금흐름표 실측치 및 Damodaran 할인율)"
         )
     elif bps > 0:
-        norm_roe = max(roe, 4.5) if arch["code"] == "DEFICIT_TURNAROUND" else roe
+        norm_roe = 4.5 if arch["code"] == "DEFICIT_TURNAROUND" else sust_roe
         raw_rim = _calc_rim_price(bps, norm_roe, ke_base, g_base, holding_disc=holding_disc)
         if dps > 0 and arch["code"] == "FIN_HOLDING_DIV":
             dcf_model_name = "RIM·DDM 결합 (DCF 대체)"
@@ -476,9 +486,10 @@ def compute_multi_model_valuation(
                 f"최신 FCF 음수({fcf_latest:.1f}억)" if isinstance(fcf_latest, (int, float)) and fcf_latest <= 0
                 else ("3개년 평균 FCF 음수" if (fcf_hist and avg_hist_fcf <= 0) else "실시간 FCF·순부채 원문 비공시 또는 적자 구간")
             )
+            roe_cap_str = f"정상화 ROE {norm_roe:.1f}%(실측 {roe:.1f}% 상한 보정)" if roe > norm_roe else f"ROE {norm_roe:.1f}%"
             dcf_basis = (
                 f"{fb_reason}로 억지 추정을 배제하고 RIM(잔여이익모델) Fallback 발동 | "
-                f"가정: 요구수익률 {ke_base:.1f}%, 영구성장률 {g_base:.1f}% (근거: BPS ￦{int(bps):,}·ROE {norm_roe:.1f}% 기반)"
+                f"가정: 요구수익률 {ke_base:.1f}%, 영구성장률 {g_base:.1f}% (근거: BPS ￦{int(bps):,}·{roe_cap_str} 기반)"
             )
 
     # ── 가중치 비례 재분배 (산출 불가 모델 발생 시 합계 100% 보장) ──
@@ -550,18 +561,19 @@ def compute_multi_model_valuation(
             if arch["code"] == "DEFICIT_TURNAROUND":
                 pbr_s = pbr_price or 0.0
             else:
-                pbr_s = (bps * min(max(roe / ke_s, 0.70), 3.0) * (0.75 if arch["is_holding"] else 1.0)) if bps > 0 else 0.0
+                pbr_s = (bps * min(max(sust_roe / ke_s, 0.70), 2.60) * (0.75 if arch["is_holding"] else 1.0)) if bps > 0 else 0.0
                 if arch["is_holding"] and bps > 0:
-                    pbr_s = bps * min(max((roe / ke_s) * 0.75, 0.48), 0.75)
+                    pbr_s = bps * min(max((sust_roe / ke_s) * 0.75, 0.48), 0.75)
 
             if used_true_dcf:
                 dcf_s = _calc_5y_dcf_per_share(base_fcf_uk, shares_out, g5_base, ke_s, g_s, excess_debt_uk)
                 if bps > 0:
-                    ref_r = _calc_rim_price(bps, roe, ke_s, g_s, holding_disc=0.0)
+                    ref_r = _calc_rim_price(bps, sust_roe, ke_s, g_s, holding_disc=0.0)
                     if ref_r > 0 and dcf_s > ref_r * 1.75:
                         dcf_s = dcf_s * 0.55 + ref_r * 0.45
             else:
-                dcf_s = _calc_rim_price(bps, max(roe, 4.5), ke_s, g_s, holding_disc=holding_disc) if bps > 0 else 0.0
+                rim_roe_s = 4.5 if arch["code"] == "DEFICIT_TURNAROUND" else max(sust_roe, 4.5)
+                dcf_s = _calc_rim_price(bps, rim_roe_s, ke_s, g_s, holding_disc=holding_disc) if bps > 0 else 0.0
                 if dps > 0 and arch["code"] == "FIN_HOLDING_DIV":
                     ddm_s = (dps * (1.0 + g_s / 100.0)) / max((ke_s - g_s) / 100.0, 0.04)
                     dcf_s = dcf_s * 0.70 + ddm_s * 0.30
